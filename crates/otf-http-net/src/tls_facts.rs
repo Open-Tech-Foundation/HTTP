@@ -1,19 +1,32 @@
-//! What a finished TLS handshake agreed, in IANA's names (D281).
+//! What a finished TLS handshake agreed, in IANA's names.
 //!
 //! Read once per connection, on either side, and shared by everything that
 //! rides on it. rustls names its enums after its own constants
-//! (`TLS13_AES_256_GCM_SHA384`); OpenTelemetry's `tls.cipher` and `tls.curve`
-//! want the registry's names, so the mapping is by code point, in tables with a
+//! (`TLS13_AES_256_GCM_SHA384`); callers want the registry's names, so the mapping is by code point, in tables with a
 //! test per entry. A code point the tables do not know is left out rather than
 //! guessed: an absent attribute is honest, a wrong one is not.
 
-use std::sync::Arc;
-
-use es_runtime_providers::TlsFacts;
 use tokio_rustls::rustls::{CommonState, ProtocolVersion};
 
+/// What a TLS handshake agreed. The names are IANA's:
+/// `TLS_AES_256_GCM_SHA384`, not rustls's `TLS13_AES_256_GCM_SHA384`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsFacts {
+    /// `1.3` or `1.2`.
+    pub version: &'static str,
+    /// The cipher suite's name. `None` for one the table does not know, rather
+    /// than a guessed name.
+    pub cipher: Option<&'static str>,
+    /// The key exchange's "TLS Supported Groups" name (`X25519MLKEM768`,
+    /// `MLKEM1024`, `x25519`, `secp256r1`).
+    pub group: Option<&'static str>,
+    /// The ALPN protocol agreed, if any.
+    pub alpn: Option<String>,
+}
+
 /// The facts of `conn`'s handshake, or `None` before it finished.
-pub(crate) fn tls_facts(conn: &CommonState) -> Option<Arc<TlsFacts>> {
+#[must_use]
+pub fn tls_facts(conn: &CommonState) -> Option<TlsFacts> {
     let version = match conn.protocol_version()? {
         ProtocolVersion::TLSv1_3 => "1.3",
         ProtocolVersion::TLSv1_2 => "1.2",
@@ -30,12 +43,12 @@ pub(crate) fn tls_facts(conn: &CommonState) -> Option<Arc<TlsFacts>> {
     let alpn = conn
         .alpn_protocol()
         .map(|id| String::from_utf8_lossy(id).into_owned());
-    Some(Arc::new(TlsFacts {
+    Some(TlsFacts {
         version,
         cipher,
         group,
         alpn,
-    }))
+    })
 }
 
 /// IANA "TLS Cipher Suites" names for the suites rustls implements.
@@ -54,7 +67,7 @@ fn cipher_name(code: u16) -> Option<&'static str> {
     })
 }
 
-/// IANA "TLS Supported Groups" names, the registry `tls.curve` maps to.
+/// IANA "TLS Supported Groups" names, the key exchange registry.
 fn group_name(code: u16) -> Option<&'static str> {
     Some(match code {
         0x0017 => "secp256r1",

@@ -10,7 +10,15 @@ ignore = []
 [licenses]
 version = 2
 confidence-threshold = 0.9
-allow = ["Apache-2.0", "MIT"]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "ISC",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    # unicode-ident, which the tests' procedural macros are built with.
+    "Unicode-3.0",
+]
 exceptions = [
     # LLVM's libFuzzer itself, compiled into the fuzz targets only.
     { crate = "libfuzzer-sys", allow = ["NCSA"] },

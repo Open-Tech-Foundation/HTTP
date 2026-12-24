@@ -14,6 +14,7 @@ cargo-fuzz = true
 [dependencies]
 # Dev-only fuzzing runtime, never shipped.
 libfuzzer-sys = "0.4"
+otf-http-net = { path = "../crates/otf-http-net" }
 otf-http-proto = { path = "../crates/otf-http-proto" }
 
 [profile.release]
@@ -64,6 +65,20 @@ bench = false
 [[bin]]
 name = "ws_frame"
 path = "fuzz_targets/ws_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_connect"
+path = "fuzz_targets/proxy_connect.rs"
 test = false
 doc = false
 bench = false

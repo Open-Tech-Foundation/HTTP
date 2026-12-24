@@ -1,39 +1,25 @@
-//! Which DNS servers to ask: the system's.
+//! Which DNS servers the system is configured with, on Unix: the `nameserver`
+//! lines of `/etc/resolv.conf`, which macOS keeps in step with its active
+//! resolvers. A macOS VPN's split DNS lives only in its scoped resolvers, so a
+//! name served that way needs a resolver given that VPN's servers.
 //!
-//! On Unix — Linux and macOS alike — that is the `nameserver` lines of
-//! `/etc/resolv.conf`, which macOS keeps in step with its active resolvers. A
-//! macOS VPN's split DNS lives only in its scoped resolvers, so a name served
-//! that way needs `resolveDns`'s `nameServer`. On Windows it is the DNS servers
-//! of the adapters that are up (`windows.rs`).
+//! Windows keeps its servers behind a system call that takes `unsafe`, which
+//! this crate forbids: there the caller finds them and passes them in.
 
-use std::net::SocketAddr;
-#[cfg(any(unix, test))]
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// glibc's `MAXNS`: no more servers than this are asked.
 const MAX_SERVERS: usize = 3;
 
 /// The system's DNS servers, in the order to ask them.
+#[cfg(unix)]
 pub(crate) fn system_servers() -> Vec<SocketAddr> {
-    #[cfg(unix)]
-    {
-        let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-        resolv_conf(&text)
-    }
-    #[cfg(windows)]
-    {
-        super::windows::adapter_dns_servers()
-            .into_iter()
-            .take(MAX_SERVERS)
-            .map(|ip| SocketAddr::new(ip, 53))
-            .collect()
-    }
+    resolv_conf(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default())
 }
 
 /// The servers a `resolv.conf` names. With none, the local machine, as
 /// resolv.conf(5) specifies. A scoped IPv6 address (`fe80::1%eth0`) cannot be
 /// reached without its interface and is skipped.
-#[cfg(any(unix, test))]
 pub(crate) fn resolv_conf(text: &str) -> Vec<SocketAddr> {
     let servers: Vec<SocketAddr> = text
         .lines()

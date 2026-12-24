@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Regenerates the ML-DSA-87 test PKI (D278): a CA and a `localhost` leaf it
+# Regenerates the ML-DSA-87 test PKI: a CA and a `localhost` leaf it
 # signs. Needs OpenSSL 3.5 or later, the first with ML-DSA. Committed rather
 # than made in the tests because rcgen signs ML-DSA only behind aws-lc-rs's
-# `unstable` feature, which would then be built into the tests' esrun.
+# `unstable` feature, which would then be built into the tests.
 set -euo pipefail
 cd "$(dirname "$0")"
 days=36500

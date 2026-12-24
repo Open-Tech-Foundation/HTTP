@@ -1,52 +1,34 @@
-//! The outbound HTTP proxy (DECISIONS D205): which targets go through it, and
-//! the connection to it.
+//! Outbound HTTP proxies: which targets go through one, and the connection to
+//! it.
 //!
-//! One module so that every client that honors the proxy — `fetch`'s
-//! connector, the `WebSocket` client, the `--otel` exporter — reaches it the
-//! same way. A `http:` target is *forwarded* (the client sends its request to
-//! the proxy in absolute form, so only [`ProxyServer::connect`] is needed);
-//! anything else is *tunnelled* with `CONNECT` ([`ProxyServer::tunnel`]) and
-//! the target's own TLS, if any, runs inside the tunnel.
+//! An `http:` target is *forwarded* (the client sends its request to the proxy
+//! in absolute form, over [`ProxyServer::forward`]'s connection); anything else
+//! is *tunnelled* with `CONNECT` ([`ProxyServer::tunnel`]), and the target's own
+//! TLS, if any, runs inside the tunnel.
 //!
 //! Credentials come from the proxy URL's userinfo and leave this module only
 //! as a `Proxy-Authorization` value. Nothing here formats them: a
 //! [`ProxyServer`] displays as `scheme://host:port`.
 
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv6Addr};
 
-use es_runtime_common::ErrorCode;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 
+use crate::{Connector, Error, ErrorKind, Purpose};
+
 /// A byte stream to a target or a proxy: TCP, TLS over TCP, or TLS inside a
 /// tunnel inside TLS. Boxed so every combination is one type to the clients.
-pub(crate) trait Wire: AsyncRead + AsyncWrite + Unpin + Send {}
+pub trait Wire: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Wire for T {}
 
 /// A boxed [`Wire`].
-pub(crate) type BoxWire = Box<dyn Wire>;
+pub type BoxWire = Box<dyn Wire>;
 
 /// The most of a `CONNECT` response head read before the proxy is taken to be
 /// misbehaving. A real one is a status line and a few headers.
 const HEAD_LIMIT: usize = 16 * 1024;
-
-/// A failure reaching or tunnelling through the proxy, with its code.
-#[derive(Debug)]
-pub(crate) struct ProxyError {
-    pub(crate) code: ErrorCode,
-    pub(crate) message: String,
-}
-
-impl std::fmt::Display for ProxyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ProxyError {}
 
 /// One proxy server: where it is, whether it is spoken to over TLS, and the
 /// `Proxy-Authorization` value its URL's credentials make.
@@ -77,96 +59,131 @@ impl std::fmt::Display for ProxyServer {
 }
 
 impl ProxyServer {
-    /// Parses a proxy URL: `http://` or `https://`, optional `user:pass@`, a
-    /// host, an optional port (the scheme's default otherwise). The error
-    /// never repeats the URL, which may hold a password.
-    pub fn parse(text: &str) -> Result<ProxyServer, String> {
-        let url = url::Url::parse(text).map_err(|e| format!("not a URL ({e})"))?;
-        let tls = match url.scheme() {
-            "http" => false,
-            "https" => true,
-            other => {
-                return Err(format!(
-                    "a {other}: proxy is not supported; it must be http:// or https://"
-                ));
-            }
+    /// Reads a proxy URL: `http://` or `https://`, optional `user:pass@`
+    /// (percent-encoded), a host, an optional port (the scheme's default
+    /// otherwise). An international host name must be in its `xn--` form.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Proxy`]. The message never repeats the URL, which may hold
+    /// a password.
+    pub fn parse(text: &str) -> Result<ProxyServer, Error> {
+        let bad = |message: &str| Error::new(ErrorKind::Proxy, message);
+        let (scheme, rest) = text
+            .split_once("://")
+            .ok_or_else(|| bad("not a proxy URL: it must be http:// or https:// and a host"))?;
+        let tls = if scheme.eq_ignore_ascii_case("http") {
+            false
+        } else if scheme.eq_ignore_ascii_case("https") {
+            true
+        } else {
+            return Err(bad(
+                "this kind of proxy is not supported; it must be http:// or https://",
+            ));
         };
-        let host = url
-            .host_str()
-            .filter(|h| !h.is_empty())
-            .ok_or("the URL has no host")?
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let port = url.port_or_known_default().ok_or("the URL has no port")?;
-        if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
-            return Err("a proxy URL is a scheme, a host and a port; it has no path".to_string());
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        if rest.contains(['/', '\\', '?', '#']) {
+            return Err(bad(
+                "a proxy URL is a scheme, a host and a port; it has no path",
+            ));
         }
-        let authorization = if url.username().is_empty() && url.password().is_none() {
+        // The last `@`: a password may hold one that was not encoded.
+        let (userinfo, place) = match rest.rsplit_once('@') {
+            Some((userinfo, place)) => (userinfo, place),
+            None => ("", rest),
+        };
+        let (host, port) = host_and_port(place).map_err(bad)?;
+        let authorization = if matches!(userinfo, "" | ":") {
             None
         } else {
-            let decode = |part: &str| {
-                percent_decode(part).ok_or("the URL's credentials are not valid UTF-8")
-            };
-            let user = decode(url.username())?;
-            let pass = decode(url.password().unwrap_or(""))?;
-            use base64::Engine;
-            let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
-            Some(format!("Basic {token}"))
+            let (user, pass) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+            let mut credentials = percent_decode(user);
+            credentials.push(b':');
+            credentials.extend(percent_decode(pass));
+            if std::str::from_utf8(&credentials).is_err() {
+                return Err(bad("the URL's credentials are not valid UTF-8"));
+            }
+            Some(format!("Basic {}", base64(&credentials)))
         };
         Ok(ProxyServer {
             tls,
             host,
-            port,
+            port: port.unwrap_or(if tls { 443 } else { 80 }),
             authorization,
         })
     }
 
     /// The `Proxy-Authorization` value, when the URL carried credentials.
+    #[must_use]
     pub fn authorization(&self) -> Option<&str> {
         self.authorization.as_deref()
     }
 
-    /// TCP to the proxy, and TLS when it is an `https://` proxy — verified
-    /// against `tls`, which offers no ALPN (the proxy is spoken to over
-    /// HTTP/1.1).
-    pub(crate) async fn connect(&self, tls: &TlsConnector) -> Result<BoxWire, ProxyError> {
-        let tcp = TcpStream::connect((self.host.as_str(), self.port))
-            .await
-            .map_err(|e| ProxyError {
-                code: ErrorCode::from_io_kind(e.kind()),
-                message: format!("cannot reach the proxy {self}: {e}"),
-            })?;
-        let _ = tcp.set_nodelay(true);
-        if !self.tls {
-            return Ok(Box::new(tcp));
-        }
-        let name = ServerName::try_from(self.host.clone()).map_err(|_| ProxyError {
-            code: ErrorCode::Tls,
-            message: format!("the proxy {self} is not a name TLS can verify"),
-        })?;
-        let stream = tls.connect(name, tcp).await.map_err(|e| ProxyError {
-            code: ErrorCode::Tls,
-            message: format!("TLS to the proxy {self}: {e}"),
-        })?;
-        Ok(Box::new(stream))
-    }
-
-    /// A tunnel through the proxy to `host:port`: [`connect`](Self::connect),
-    /// then `CONNECT`, answered with a 2xx. The returned stream is the bytes
-    /// to and from the target; the caller runs the target's TLS over it.
-    pub(crate) async fn tunnel(
+    /// A connection to the proxy, for forwarding requests to the `http:` target
+    /// `host:port` in absolute form: TCP, and TLS when it is an `https://`
+    /// proxy, verified against `tls`, which offers no ALPN (the proxy is spoken
+    /// to over HTTP/1.1).
+    ///
+    /// A connection reused for another target needs
+    /// [`Connector::check_through_proxy`] first.
+    ///
+    /// # Errors
+    /// What [`Connector::connect`] fails with, and [`ErrorKind::Tls`].
+    pub async fn forward(
         &self,
+        connector: &Connector,
         tls: &TlsConnector,
         host: &str,
         port: u16,
-    ) -> Result<BoxWire, ProxyError> {
-        let mut wire = self.connect(tls).await?;
-        let authority = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
+    ) -> Result<BoxWire, Error> {
+        connector.check_through_proxy(host, port)?;
+        connector
+            .within(&self.host, self.port, self.reach(connector, tls))
+            .await
+    }
+
+    /// A tunnel through the proxy to `host:port`: a connection to the proxy,
+    /// then `CONNECT`, answered with a 2xx. The returned stream is the bytes
+    /// to and from the target; the caller runs the target's TLS over it.
+    ///
+    /// # Errors
+    /// What [`forward`](Self::forward) fails with, and [`ErrorKind::Proxy`]
+    /// when the proxy refuses, [`ErrorKind::Protocol`] or [`ErrorKind::Limit`]
+    /// when its answer is not one.
+    pub async fn tunnel(
+        &self,
+        connector: &Connector,
+        tls: &TlsConnector,
+        host: &str,
+        port: u16,
+    ) -> Result<BoxWire, Error> {
+        let authority = authority(host, port)?;
+        connector.check_through_proxy(host, port)?;
+        connector
+            .within(&self.host, self.port, async {
+                let wire = self.reach(connector, tls).await?;
+                self.ask_for_tunnel(wire, &authority).await
+            })
+            .await
+    }
+
+    async fn reach(&self, connector: &Connector, tls: &TlsConnector) -> Result<BoxWire, Error> {
+        let tcp = connector
+            .dial(&self.host, self.port, Purpose::Proxy)
+            .await
+            .map_err(|e| e.context(format_args!("the proxy {self}")))?;
+        if !self.tls {
+            return Ok(Box::new(tcp));
+        }
+        let name = ServerName::try_from(self.host.clone())
+            .map_err(|_| Error::tls(format!("the proxy {self} is not a name TLS can verify")))?;
+        let stream = tls
+            .connect(name, tcp)
+            .await
+            .map_err(|e| Error::tls(format!("TLS to the proxy {self}: {e}")).with_io(e.kind()))?;
+        Ok(Box::new(stream))
+    }
+
+    async fn ask_for_tunnel(&self, mut wire: BoxWire, authority: &str) -> Result<BoxWire, Error> {
         let mut head = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(auth) = &self.authorization {
             head.push_str("Proxy-Authorization: ");
@@ -174,44 +191,43 @@ impl ProxyServer {
             head.push_str("\r\n");
         }
         head.push_str("\r\n");
-        let io = |e: std::io::Error| ProxyError {
-            code: ErrorCode::from_io_kind(e.kind()),
-            message: format!("the proxy {self}: {e}"),
+        let io = |e: std::io::Error| {
+            Error::new(ErrorKind::Connect, format!("the proxy {self}: {e}")).with_io(e.kind())
         };
         wire.write_all(head.as_bytes()).await.map_err(io)?;
         wire.flush().await.map_err(io)?;
         // Byte by byte, so nothing past the head is consumed: after a 2xx the
         // next byte is the target's, and the target's TLS reads it.
-        let mut response = Vec::with_capacity(256);
+        let mut answer = AnswerHead::default();
         let mut byte = [0u8; 1];
-        while !response.ends_with(b"\r\n\r\n") {
-            if response.len() >= HEAD_LIMIT {
-                return Err(ProxyError {
-                    code: ErrorCode::ProxyTunnel,
-                    message: format!("the proxy {self} sent no end to its CONNECT response"),
-                });
-            }
+        loop {
             if wire.read(&mut byte).await.map_err(io)? == 0 {
-                return Err(ProxyError {
-                    code: ErrorCode::ProxyTunnel,
-                    message: format!("the proxy {self} closed the connection on CONNECT"),
-                });
+                return Err(Error::new(
+                    ErrorKind::Proxy,
+                    format!("the proxy {self} closed the connection on CONNECT"),
+                ));
             }
-            response.push(byte[0]);
+            match answer.push(byte[0]) {
+                Some(true) => break,
+                Some(false) => {}
+                None => {
+                    return Err(Error::new(
+                        ErrorKind::Limit,
+                        format!(
+                            "the proxy {self} sent no end to its CONNECT response within \
+                             {HEAD_LIMIT} bytes"
+                        ),
+                    ));
+                }
+            }
         }
-        let status_line = String::from_utf8_lossy(&response);
-        let status_line = status_line.lines().next().unwrap_or_default();
-        let mut parts = status_line.splitn(3, ' ');
-        let version = parts.next().unwrap_or_default();
-        let status: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        if !version.starts_with("HTTP/1.") || status == 0 {
-            return Err(ProxyError {
-                code: ErrorCode::ProxyTunnel,
-                message: format!("the proxy {self} did not answer CONNECT with HTTP"),
-            });
-        }
+        let Some((status, reason)) = answer.status() else {
+            return Err(Error::new(
+                ErrorKind::Protocol,
+                format!("the proxy {self} did not answer CONNECT with HTTP"),
+            ));
+        };
         if !(200..300).contains(&status) {
-            let reason = parts.next().unwrap_or_default().trim();
             let hint = match status {
                 407 if self.authorization.is_none() => {
                     "; it wants credentials, given as http://user:pass@host:port"
@@ -219,40 +235,172 @@ impl ProxyServer {
                 407 => "; it refused the credentials given",
                 _ => "",
             };
-            return Err(ProxyError {
-                code: ErrorCode::ProxyTunnel,
-                message: format!(
+            return Err(Error::new(
+                ErrorKind::Proxy,
+                format!(
                     "the proxy {self} refused a tunnel to {authority}: {status} {reason}{hint}"
                 ),
-            });
+            ));
         }
         Ok(wire)
     }
 }
 
-/// Percent-decodes a URL userinfo part, `None` when the bytes are not UTF-8.
-fn percent_decode(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+/// The head of the proxy's answer to `CONNECT`, taken a byte at a time.
+#[derive(Default)]
+struct AnswerHead(Vec<u8>);
+
+impl AnswerHead {
+    /// Adds a byte. Whether the head is now whole; `None` once it is longer
+    /// than [`HEAD_LIMIT`].
+    fn push(&mut self, byte: u8) -> Option<bool> {
+        if self.0.len() >= HEAD_LIMIT {
+            return None;
         }
+        self.0.push(byte);
+        Some(self.0.ends_with(b"\r\n\r\n"))
     }
-    String::from_utf8(out).ok()
+
+    /// The status and reason, `None` when this is not HTTP/1.
+    fn status(&self) -> Option<(u16, String)> {
+        let text = String::from_utf8_lossy(&self.0);
+        let mut parts = text.lines().next()?.splitn(3, ' ');
+        if !parts.next()?.starts_with("HTTP/1.") {
+            return None;
+        }
+        let status = parts.next()?.parse().ok().filter(|&status| status != 0)?;
+        Some((status, parts.next().unwrap_or_default().trim().to_string()))
+    }
 }
 
-/// The process's proxy configuration: a server per target scheme, and the
-/// targets that go direct.
+/// Reads `bytes` as a proxy's answer to `CONNECT`. True when it held a whole
+/// head with a status.
+#[cfg(fuzzing)]
+pub fn fuzz(bytes: &[u8]) -> bool {
+    let mut head = AnswerHead::default();
+    for &byte in bytes {
+        match head.push(byte) {
+            Some(true) => return head.status().is_some(),
+            Some(false) => {}
+            None => return false,
+        }
+    }
+    false
+}
+
+/// `host:port` as `CONNECT` names it. `host` goes into a request line, so
+/// anything but an address or the characters of a name is refused.
+fn authority(host: &str, port: u16) -> Result<String, Error> {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        Ok(format!("[{host}]:{port}"))
+    } else if is_name(host) {
+        Ok(format!("{host}:{port}"))
+    } else {
+        Err(Error::new(
+            ErrorKind::Resolve,
+            format!("{host:?} is not a host name or an address"),
+        ))
+    }
+}
+
+/// Whether `host` has only the characters of a name or an IPv4 address.
+fn is_name(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+/// A proxy URL's host, in lower case and without brackets, and its port.
+fn host_and_port(place: &str) -> Result<(String, Option<u16>), &'static str> {
+    let (host, port) = if let Some(rest) = place.strip_prefix('[') {
+        let (host, port) = rest.split_once(']').ok_or("an unclosed [ in the URL")?;
+        let ip: Ipv6Addr = host
+            .parse()
+            .map_err(|_| "the URL's host is not an IPv6 address")?;
+        if !port.is_empty() && !port.starts_with(':') {
+            return Err("the URL has something after its host");
+        }
+        (ip.to_string(), port.strip_prefix(':').unwrap_or(port))
+    } else {
+        let (host, port) = place.split_once(':').unwrap_or((place, ""));
+        if host.is_empty() {
+            return Err("the URL has no host");
+        }
+        if !is_name(host) {
+            return Err(
+                "the URL's host is not a name or an address; an international name goes in its \
+                 xn-- form",
+            );
+        }
+        (host.to_ascii_lowercase(), port)
+    };
+    let port = match port {
+        "" => None,
+        digits if digits.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(digits.parse().map_err(|_| "the URL's port is over 65535")?)
+        }
+        _ => return Err("the URL's port is not a number"),
+    };
+    Ok((host, port))
+}
+
+/// Percent-decodes a URL userinfo part. A `%` without two hex digits stands for
+/// itself.
+fn percent_decode(text: &str) -> Vec<u8> {
+    let digit = |b: u8| {
+        char::from(b)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, after @ ..] = rest {
+        if let [b'%', high, low, after @ ..] = rest
+            && let (Some(high), Some(low)) = (digit(*high), digit(*low))
+        {
+            out.push(high << 4 | low);
+            rest = after;
+        } else {
+            out.push(*first);
+            rest = after;
+        }
+    }
+    out
+}
+
+/// RFC 4648 §4, padded, for `Basic` credentials.
+fn base64(bytes: &[u8]) -> String {
+    let digit = |six: u32| {
+        char::from(match (six & 63) as u8 {
+            n @ 0..=25 => b'A' + n,
+            n @ 26..=51 => b'a' + n - 26,
+            n @ 52..=61 => b'0' + n - 52,
+            62 => b'+',
+            _ => b'/',
+        })
+    };
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let bits = chunk
+            .iter()
+            .chain(&[0, 0])
+            .take(3)
+            .fold(0u32, |bits, &b| bits << 8 | u32::from(b));
+        out.push(digit(bits >> 18));
+        out.push(digit(bits >> 12));
+        out.push(if chunk.len() > 1 {
+            digit(bits >> 6)
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { digit(bits) } else { '=' });
+    }
+    out
+}
+
+/// Which proxy a target goes through: a server per target scheme, and the
+/// targets that go direct. Loopback always goes direct.
 #[derive(Debug, Clone)]
 pub struct Proxies {
     /// For `http:` and `ws:` targets.
@@ -263,66 +411,29 @@ pub struct Proxies {
 }
 
 impl Proxies {
-    /// `esrun`'s form: `--proxy=<url>` for every target, `--no-proxy` entries
-    /// as exceptions. The error names the flag; it never repeats the URL.
-    pub fn from_flags(url: &str, no_proxy: &[String]) -> Result<Proxies, String> {
-        let server = ProxyServer::parse(url).map_err(|e| format!("--proxy: {e}"))?;
+    /// Proxies for `http:`/`ws:` targets and for `https:`/`wss:` targets, except
+    /// those `bypass` lists. Each of its strings holds entries separated by
+    /// commas or whitespace: `*` for every target; a domain, which covers its
+    /// subdomains (`example.com`, `.example.com`, `*.example.com`); an IP
+    /// address; or a CIDR block. A domain or an address may name a `:port`.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Proxy`] for an entry that is none of these.
+    pub fn new(
+        http: Option<ProxyServer>,
+        https: Option<ProxyServer>,
+        bypass: &[&str],
+    ) -> Result<Proxies, Error> {
         Ok(Proxies {
-            http: Some(server.clone()),
-            https: Some(server),
-            bypass: parse_exceptions(no_proxy).map_err(|e| format!("--no-proxy: {e}"))?,
-        })
-    }
-
-    /// `esdev`'s form: the flags when given, the environment otherwise —
-    /// `https_proxy`/`HTTPS_PROXY`, `http_proxy`/`HTTP_PROXY` and
-    /// `no_proxy`/`NO_PROXY`, the lowercase name first. `None` when nothing
-    /// names a proxy, or `--no-proxy`/`NO_PROXY` is `*`.
-    pub fn from_flags_or_env(
-        url: Option<&str>,
-        no_proxy: Option<&[String]>,
-        env: impl Fn(&str) -> Option<String>,
-    ) -> Result<Option<Proxies>, String> {
-        let var = |lower: &str, upper: &str| {
-            env(lower)
-                .or_else(|| env(upper))
-                .filter(|v| !v.trim().is_empty())
-        };
-        let bypass = match no_proxy {
-            Some(list) => parse_exceptions(list).map_err(|e| format!("--no-proxy: {e}"))?,
-            None => match var("no_proxy", "NO_PROXY") {
-                Some(list) => parse_exceptions(&[list]).map_err(|e| format!("NO_PROXY: {e}"))?,
-                None => Vec::new(),
-            },
-        };
-        let (http, https) = match url {
-            Some(url) => {
-                let server = ProxyServer::parse(url).map_err(|e| format!("--proxy: {e}"))?;
-                (Some(server.clone()), Some(server))
-            }
-            None => {
-                let parse = |name: &str, value: Option<String>| {
-                    value
-                        .map(|v| ProxyServer::parse(v.trim()).map_err(|e| format!("{name}: {e}")))
-                        .transpose()
-                };
-                (
-                    parse("HTTP_PROXY", var("http_proxy", "HTTP_PROXY"))?,
-                    parse("HTTPS_PROXY", var("https_proxy", "HTTPS_PROXY"))?,
-                )
-            }
-        };
-        let proxies = Proxies {
             http,
             https,
-            bypass,
-        };
-        let off = proxies.bypass.iter().any(|e| matches!(e, Exception::All));
-        Ok((!off && (proxies.http.is_some() || proxies.https.is_some())).then_some(proxies))
+            bypass: parse_exceptions(bypass).map_err(|e| Error::new(ErrorKind::Proxy, e))?,
+        })
     }
 
     /// The proxy a `scheme://host:port` target goes through, `None` for
     /// direct. `scheme` is the target's: `http`/`ws` or `https`/`wss`.
+    #[must_use]
     pub fn for_target(&self, scheme: &str, host: &str, port: u16) -> Option<&ProxyServer> {
         let server = match scheme {
             "http" | "ws" => self.http.as_ref(),
@@ -334,11 +445,6 @@ impl Proxies {
             return None;
         }
         Some(server)
-    }
-
-    /// Shared ownership, for the clients that hold it.
-    pub fn shared(self) -> Arc<Proxies> {
-        Arc::new(self)
     }
 }
 
@@ -360,7 +466,7 @@ fn is_loopback(host: &str) -> bool {
     host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// One `--no-proxy` / `NO_PROXY` entry.
+/// One entry of a bypass list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Exception {
     /// `*`: nothing is proxied.
@@ -396,7 +502,7 @@ impl Exception {
 /// Parses exception lists: comma- or whitespace-separated, each entry `*`, a
 /// domain (`example.com`, `.example.com`, `*.example.com`), an IP, a CIDR
 /// block, any but `*` and a block optionally with `:port`.
-fn parse_exceptions(lists: &[String]) -> Result<Vec<Exception>, String> {
+fn parse_exceptions(lists: &[&str]) -> Result<Vec<Exception>, String> {
     let mut out = Vec::new();
     for entry in lists
         .iter()
@@ -576,16 +682,12 @@ pub(crate) mod test_proxy {
                 .await;
             let _ = tokio::io::copy_bidirectional(&mut socket, &mut upstream).await;
         } else {
-            // Forwarded: the target is absolute-form.
-            let Ok(url) = url::Url::parse(&target) else {
-                return;
-            };
-            let addr = format!(
-                "{}:{}",
-                url.host_str().unwrap_or_default(),
-                url.port_or_known_default().unwrap_or(80)
-            );
-            let Ok(mut upstream) = TcpStream::connect(resolve(&addr)).await else {
+            // Forwarded: the target is absolute-form, here always with a port.
+            let addr = target
+                .strip_prefix("http://")
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or_default();
+            let Ok(mut upstream) = TcpStream::connect(resolve(addr)).await else {
                 let _ = socket.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
                 return;
             };
@@ -600,7 +702,7 @@ pub(crate) mod test_proxy {
     }
 
     /// A proxy spoken to over TLS, presenting `leaf`.
-    pub(crate) async fn start_tls(mode: Mode, leaf: crate::trust::test_pki::Leaf) -> TestProxy {
+    pub(crate) async fn start_tls(mode: Mode, leaf: crate::test_pki::Leaf) -> TestProxy {
         use tokio_rustls::rustls::ServerConfig;
         use tokio_rustls::rustls::crypto::aws_lc_rs;
         let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
@@ -643,11 +745,15 @@ pub(crate) mod test_proxy {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use super::*;
+    use crate::test_pki::Ca;
 
     fn proxies(url: &str, no_proxy: &[&str]) -> Proxies {
-        let list: Vec<String> = no_proxy.iter().map(|s| s.to_string()).collect();
-        Proxies::from_flags(url, &list).unwrap()
+        let server = ProxyServer::parse(url).unwrap();
+        Proxies::new(Some(server.clone()), Some(server), no_proxy).unwrap()
     }
 
     #[test]
@@ -663,6 +769,21 @@ mod tests {
             "proxy.corp:3128",
             "http://p:3128/path",
             "ftp://p",
+            "",
+            "http://",
+            "http://:3128",
+            "http://p:http",
+            "http://p:65536",
+            "http://p:+80",
+            "http://p?q",
+            "http://p#f",
+            "http://[::1",
+            "http://[::1]3128",
+            "http://[p]:1",
+            "http://::1:3128",
+            "http://a b",
+            "http://p\r\nX: y",
+            "http://bücher.example",
         ] {
             assert!(ProxyServer::parse(bad).is_err(), "{bad} was accepted");
         }
@@ -675,8 +796,54 @@ mod tests {
         assert_eq!(server.authorization(), Some("Basic YWxAaWNlOnMzY3I6dA=="));
         assert_eq!(server.to_string(), "http://proxy.corp:3128");
         assert!(!format!("{server:?}").contains("s3cr"));
-        let error = Proxies::from_flags("socks5://u:hunter2@p:1", &[]).unwrap_err();
-        assert!(!error.contains("hunter2"), "{error}");
+        for bad in [
+            "socks5://u:hunter2@p:1",
+            "u:hunter2@p:1",
+            "http://u:hunter2@p:x",
+            "http://u:hunter2@p/x",
+            "http://u:hunter2@[p",
+            "http://u:hunter2%ff@p",
+        ] {
+            let error = ProxyServer::parse(bad).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Proxy);
+            assert!(!format!("{error} {error:?}").contains("hunter2"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_url_is_read_as_url_parsers_do() {
+        for (text, shown, credentials) in [
+            ("HTTP://Proxy.Corp:3128/", "http://proxy.corp:3128", None),
+            ("http://p:", "http://p:80", None),
+            ("https://[2001:DB8:0::1]", "https://[2001:db8::1]:443", None),
+            ("http://@p", "http://p:80", None),
+            ("http://u@p", "http://p:80", Some("u:")),
+            ("http://:p@p", "http://p:80", Some(":p")),
+            ("http://u:a@b@p", "http://p:80", Some("u:a@b")),
+            ("http://u:100%@p", "http://p:80", Some("u:100%")),
+            ("http://u:%zz%4@p", "http://p:80", Some("u:%zz%4")),
+        ] {
+            let server = ProxyServer::parse(text).unwrap();
+            assert_eq!(server.to_string(), shown, "{text}");
+            let expected = credentials.map(|c| format!("Basic {}", base64(c.as_bytes())));
+            assert_eq!(server.authorization(), expected.as_deref(), "{text}");
+        }
+    }
+
+    #[test]
+    fn base64_matches_rfc_4648() {
+        for (plain, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(plain.as_bytes()), encoded);
+        }
+        assert_eq!(base64(&[0xfb, 0xff, 0xbf]), "+/+/");
     }
 
     #[test]
@@ -727,70 +894,48 @@ mod tests {
 
     #[test]
     fn a_bad_exception_is_refused_by_name() {
-        let error = Proxies::from_flags("http://p:1", &["10.0.0.0/40".into()]).unwrap_err();
-        assert!(error.contains("10.0.0.0/40"), "{error}");
-        let error = Proxies::from_flags("http://p:1", &["host:port".into()]).unwrap_err();
-        assert!(error.contains("not a number"), "{error}");
-    }
-
-    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let map: std::collections::HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        move |name| map.get(name).cloned()
+        let error = Proxies::new(None, None, &["10.0.0.0/40"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Proxy);
+        assert!(error.to_string().contains("10.0.0.0/40"), "{error}");
+        let error = Proxies::new(None, None, &["host:port"]).unwrap_err();
+        assert!(error.to_string().contains("not a number"), "{error}");
     }
 
     #[test]
-    fn the_environment_names_a_proxy_per_scheme() {
-        let p = Proxies::from_flags_or_env(
-            None,
-            None,
-            env(&[
-                ("HTTP_PROXY", "http://plain:1"),
-                ("https_proxy", "http://lower:2"),
-                ("HTTPS_PROXY", "http://upper:3"),
-                ("NO_PROXY", "skip.me"),
-            ]),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            p.for_target("http", "a.org", 80).unwrap().to_string(),
-            "http://plain:1"
-        );
-        assert_eq!(
-            p.for_target("wss", "a.org", 443).unwrap().to_string(),
-            "http://lower:2"
-        );
-        assert!(p.for_target("https", "skip.me", 443).is_none());
+    fn each_target_scheme_has_its_own_proxy() {
+        let server = |url| Some(ProxyServer::parse(url).unwrap());
+        let both = Proxies::new(server("http://plain:1"), server("http://secure:2"), &[]).unwrap();
+        let through = |proxies: &Proxies, scheme: &str| {
+            proxies
+                .for_target(scheme, "a.org", 80)
+                .map(ToString::to_string)
+        };
+        for (scheme, proxy) in [
+            ("http", Some("http://plain:1")),
+            ("ws", Some("http://plain:1")),
+            ("https", Some("http://secure:2")),
+            ("wss", Some("http://secure:2")),
+            ("ftp", None),
+        ] {
+            assert_eq!(through(&both, scheme).as_deref(), proxy, "{scheme}");
+        }
+        let one = Proxies::new(None, server("http://secure:2"), &[]).unwrap();
+        assert_eq!(through(&one, "http"), None);
+        let off = Proxies::new(server("http://p:1"), None, &["*"]).unwrap();
+        assert_eq!(through(&off, "http"), None);
     }
 
-    #[test]
-    fn flags_override_the_environment() {
-        let vars = env(&[("HTTPS_PROXY", "http://env:1"), ("NO_PROXY", "a.org")]);
-        let p = Proxies::from_flags_or_env(Some("http://flag:2"), Some(&[]), &vars)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            p.for_target("https", "a.org", 443).unwrap().to_string(),
-            "http://flag:2"
-        );
-        assert_eq!(
-            p.for_target("http", "b.org", 80).unwrap().to_string(),
-            "http://flag:2"
-        );
-        let off = Proxies::from_flags_or_env(None, Some(&["*".to_string()]), &vars).unwrap();
-        assert!(off.is_none(), "--no-proxy=* left a proxy on");
-        assert!(
-            Proxies::from_flags_or_env(None, None, env(&[]))
-                .unwrap()
-                .is_none()
-        );
+    fn system() -> Connector {
+        Connector::new(crate::Resolver::System)
     }
 
     fn plain_tls() -> TlsConnector {
-        TlsConnector::from(Arc::new(crate::TrustStore::bundled().client_config(&[])))
+        trusting(&crate::TrustStore::bundled())
+    }
+
+    fn trusting(store: &crate::TrustStore) -> TlsConnector {
+        let config = store.client_config(crate::TlsProfile::Default, &[]);
+        TlsConnector::from(Arc::new(config.unwrap()))
     }
 
     #[tokio::test]
@@ -808,7 +953,7 @@ mod tests {
         let proxy = test_proxy::start(test_proxy::Mode::Auth("Basic dTpw")).await;
         let server = ProxyServer::parse(&format!("http://u:p@127.0.0.1:{}", proxy.port)).unwrap();
         let mut wire = server
-            .tunnel(&plain_tls(), "127.0.0.1", target_port)
+            .tunnel(&system(), &plain_tls(), "127.0.0.1", target_port)
             .await
             .unwrap();
         wire.write_all(b"ping").await.unwrap();
@@ -821,29 +966,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_tunnel_is_err_proxy_tunnel() {
+    async fn a_refused_tunnel_is_a_proxy_error() {
         let proxy = test_proxy::start(test_proxy::Mode::Refuse).await;
         let server = ProxyServer::parse(&format!("http://127.0.0.1:{}", proxy.port)).unwrap();
-        let Err(error) = server.tunnel(&plain_tls(), "example.org", 443).await else {
+        let Err(error) = server
+            .tunnel(&system(), &plain_tls(), "example.org", 443)
+            .await
+        else {
             panic!("a refused tunnel succeeded");
         };
-        assert_eq!(error.code, ErrorCode::ProxyTunnel);
-        assert!(error.message.contains("403 Forbidden"), "{}", error.message);
+        assert_eq!(error.kind(), ErrorKind::Proxy);
+        assert!(error.to_string().contains("403 Forbidden"), "{}", error);
     }
 
     #[tokio::test]
     async fn a_407_says_the_proxy_wants_credentials() {
         let proxy = test_proxy::start(test_proxy::Mode::Auth("Basic x")).await;
         let server = ProxyServer::parse(&format!("http://127.0.0.1:{}", proxy.port)).unwrap();
-        let Err(error) = server.tunnel(&plain_tls(), "example.org", 443).await else {
+        let Err(error) = server
+            .tunnel(&system(), &plain_tls(), "example.org", 443)
+            .await
+        else {
             panic!("an unauthenticated tunnel succeeded");
         };
-        assert_eq!(error.code, ErrorCode::ProxyTunnel);
-        assert!(
-            error.message.contains("wants credentials"),
-            "{}",
-            error.message
-        );
+        assert_eq!(error.kind(), ErrorKind::Proxy);
+        assert!(error.to_string().contains("wants credentials"), "{}", error);
     }
 
     #[tokio::test]
@@ -858,23 +1005,199 @@ mod tests {
         reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let port = reserved.local_addr().unwrap().port();
         let server = ProxyServer::parse(&format!("http://u:hunter2@127.0.0.1:{port}")).unwrap();
-        let Err(error) = server.tunnel(&plain_tls(), "example.org", 443).await else {
+        let Err(error) = server
+            .tunnel(&system(), &plain_tls(), "example.org", 443)
+            .await
+        else {
             panic!("an unreachable proxy tunnelled");
         };
         assert!(
             matches!(
-                error.code,
-                ErrorCode::ConnectionRefused | ErrorCode::TimedOut
+                error.io_kind(),
+                Some(std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut)
             ),
             "{:?}: {}",
-            error.code,
-            error.message
+            error.io_kind(),
+            error
         );
         assert!(
-            error.message.contains(&format!("127.0.0.1:{port}")),
+            error.to_string().contains(&format!("127.0.0.1:{port}")),
             "{}",
-            error.message
+            error
         );
-        assert!(!error.message.contains("hunter2"), "{}", error.message);
+        assert!(!error.to_string().contains("hunter2"), "{}", error);
+    }
+
+    /// A target that echoes one message of four bytes.
+    async fn echo() -> u16 {
+        let target = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = target.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = target.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            s.write_all(&buf).await.unwrap();
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn an_https_proxy_is_verified_and_tunnels() {
+        let ca = Ca::new("Proxy CA");
+        let target = echo().await;
+        let proxy = test_proxy::start_tls(test_proxy::Mode::Open, ca.leaf(&["localhost"])).await;
+        let server = ProxyServer::parse(&format!("https://localhost:{}", proxy.port)).unwrap();
+        let mut wire = server
+            .tunnel(&system(), &trusting(&ca.trust()), "127.0.0.1", target)
+            .await
+            .unwrap();
+        wire.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        wire.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+        // The same proxy, not trusted.
+        let refused = server
+            .tunnel(&system(), &plain_tls(), "127.0.0.1", target)
+            .await;
+        assert_eq!(refused.err().unwrap().kind(), ErrorKind::Tls);
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_request_goes_to_the_proxy_itself() {
+        let target = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = target.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = target.accept().await.unwrap();
+            let _ = s.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await;
+        });
+        let proxy = test_proxy::start(test_proxy::Mode::Open).await;
+        let server = ProxyServer::parse(&format!("http://127.0.0.1:{}", proxy.port)).unwrap();
+        let mut wire = server
+            .forward(&system(), &plain_tls(), "site.test", port)
+            .await
+            .unwrap();
+        let head = format!("GET http://site.test:{port}/ HTTP/1.1\r\nHost: site.test\r\n\r\n");
+        wire.write_all(head.as_bytes()).await.unwrap();
+        let mut answer = [0u8; 12];
+        wire.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 204");
+        assert_eq!(proxy.heads(), [head]);
+    }
+
+    #[tokio::test]
+    async fn the_check_is_told_of_the_proxy_and_of_a_target_address() {
+        let target = echo().await;
+        let proxy = test_proxy::start(test_proxy::Mode::Open).await;
+        let server = ProxyServer::parse(&format!("http://127.0.0.1:{}", proxy.port)).unwrap();
+        for forbidden in [Purpose::Proxy, Purpose::ThroughProxy] {
+            let connector = system().with_check(move |attempt| attempt.purpose != forbidden);
+            let tls = plain_tls();
+            for error in [
+                server
+                    .tunnel(&connector, &tls, "127.0.0.1", target)
+                    .await
+                    .err(),
+                server
+                    .forward(&connector, &tls, "127.0.0.1", target)
+                    .await
+                    .err(),
+            ] {
+                let error = error.expect("a forbidden address was connected to");
+                assert_eq!(error.kind(), ErrorKind::Denied, "{error}");
+            }
+        }
+        assert!(proxy.heads().is_empty(), "the proxy was asked");
+        // A target given by name is the proxy's to resolve.
+        let by_name = system().with_check(|attempt| attempt.purpose == Purpose::Proxy);
+        server
+            .tunnel(&by_name, &plain_tls(), "site.test", target)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_host_cannot_add_to_the_connect_request() {
+        let server = ProxyServer::parse("http://127.0.0.1:1").unwrap();
+        for host in ["a\r\nX: y", "a b", "", "a/b", "a@b", "a:1", "[::1]"] {
+            let refused = server.tunnel(&system(), &plain_tls(), host, 443).await;
+            assert_eq!(
+                refused.err().unwrap().kind(),
+                ErrorKind::Resolve,
+                "{host:?}"
+            );
+        }
+        assert_eq!(authority("::1", 443).unwrap(), "[::1]:443");
+    }
+
+    /// A tunnel through a proxy that answers `CONNECT` with `answer`.
+    async fn answered(answer: Vec<u8>) -> Result<BoxWire, Error> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            // The whole request, so that closing does not reset the answer.
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(s.read_u8().await.unwrap());
+            }
+            let _ = s.write_all(&answer).await;
+        });
+        ProxyServer::parse(&format!("http://127.0.0.1:{port}"))
+            .unwrap()
+            .tunnel(&system(), &plain_tls(), "example.org", 443)
+            .await
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_one_has_its_kind() {
+        for (answer, kind) in [
+            (b"SSH-2.0-OpenSSH_9.9\r\n\r\n".to_vec(), ErrorKind::Protocol),
+            (b"HTTP/1.1 ok\r\n\r\n".to_vec(), ErrorKind::Protocol),
+            (b"HTTP/1.1 200 OK\r\n".to_vec(), ErrorKind::Proxy),
+            (vec![b'a'; HEAD_LIMIT + 1], ErrorKind::Limit),
+        ] {
+            let error = answered(answer).await.err().unwrap();
+            assert_eq!(error.kind(), kind, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_targets_first_bytes_are_left_in_the_tunnel() {
+        let mut wire = answered(b"HTTP/1.1 200 OK\r\nVia: p\r\n\r\nhello".to_vec())
+            .await
+            .unwrap();
+        let mut first = String::new();
+        wire.read_to_string(&mut first).await.unwrap();
+        assert_eq!(first, "hello");
+    }
+
+    #[tokio::test]
+    async fn a_silent_proxy_meets_the_deadline() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let error = ProxyServer::parse(&format!("http://127.0.0.1:{port}"))
+            .unwrap()
+            .tunnel(
+                &system().with_timeout(Duration::from_millis(50)),
+                &plain_tls(),
+                "example.org",
+                443,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.io_kind(),
+            Some(std::io::ErrorKind::TimedOut),
+            "{error}"
+        );
     }
 }

@@ -1,25 +1,16 @@
-//! Shared server-side TLS for the listening providers.
+//! Server-side TLS.
 //!
-//! `runtime:net` `listen` and `runtime:http` `serve` both terminate TLS on
-//! accept, from the same inputs — a PEM certificate chain, a PEM private key,
-//! an ALPN list, and for a server that requires client certificates (D201) the
-//! CA they must chain to and the CRLs that revoke them (D202). Building the
-//! `rustls` config is exacting enough (explicit crypto provider, key formats,
-//! empty-chain handling) that having two copies would mean two things to keep
-//! right, so it lives here once.
+//! A server is configured from a PEM certificate chain, a PEM private key and
+//! an ALPN list, and, when it asks for client certificates, the CA they must
+//! chain to and the CRLs that revoke them.
 //!
-//! The configuration is replaceable while the server runs (D200): every
-//! accepted connection takes the one current when it arrives, so
-//! `setSecureContext` changes what new handshakes present and leaves open
-//! connections alone.
+//! The configuration is replaceable while the server runs: every accepted
+//! connection takes the one current when it arrives, so [`ServerTls::set`]
+//! changes what new handshakes present and leaves open connections alone.
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use es_runtime_common::ErrorCode;
-use es_runtime_providers::{ProviderError, SecureContext};
 use tokio_rustls::TlsAcceptor;
-#[cfg(test)]
-use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{
     CertificateDer, CertificateRevocationListDer, PrivateKeyDer,
@@ -27,58 +18,88 @@ use tokio_rustls::rustls::pki_types::{
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig};
 
-fn err(e: impl ToString) -> ProviderError {
-    ProviderError::Coded {
-        code: ErrorCode::Tls,
-        message: e.to_string(),
-    }
+use crate::Error;
+use crate::tls_profile::{self, TlsProfile};
+
+/// What a TLS server is configured from.
+#[derive(Clone, Default)]
+pub struct ServerTlsMaterial {
+    /// PEM certificate chain, leaf first.
+    pub cert: Vec<u8>,
+    /// PEM private key (PKCS#8, PKCS#1 or SEC1).
+    pub key: Vec<u8>,
+    /// Whether every connection must present a client certificate.
+    pub request_cert: bool,
+    /// PEM CA client certificates must chain to. Required with
+    /// `request_cert`, and an error without it.
+    pub client_ca: Vec<u8>,
+    /// PEM CRLs client certificates are checked against.
+    pub crl: Vec<u8>,
 }
 
-/// What a TLS server is configured from. Kept whole so a partial
-/// `setSecureContext` can be merged into it.
+/// A change to a running server's [`ServerTlsMaterial`]. What is `None` keeps
+/// its current value.
 #[derive(Clone, Default)]
-pub(crate) struct ServerTlsMaterial {
-    pub cert: Vec<u8>,
-    pub key: Vec<u8>,
-    /// Client certificates must chain to this (D201). Empty ⇒ none requested.
-    pub client_ca: Vec<u8>,
-    /// PEM CRLs a client certificate is checked against (D202).
-    pub crl: Vec<u8>,
-    /// Whether a client certificate is required (`requestCert: true`).
-    pub request_cert: bool,
+pub struct ServerTlsUpdate {
+    /// PEM certificate chain, leaf first.
+    pub cert: Option<Vec<u8>>,
+    /// PEM private key.
+    pub key: Option<Vec<u8>>,
+    /// PEM CA client certificates must chain to.
+    pub client_ca: Option<Vec<u8>>,
+    /// PEM CRLs client certificates are checked against.
+    pub crl: Option<Vec<u8>>,
 }
 
 /// A TLS server's current configuration, replaceable while it runs. Cheap to
 /// clone: every clone is the same server.
 #[derive(Clone)]
-pub(crate) struct ServerTls {
+pub struct ServerTls {
+    profile: TlsProfile,
     current: Arc<RwLock<TlsAcceptor>>,
     material: Arc<Mutex<ServerTlsMaterial>>,
     alpn: Arc<Vec<String>>,
 }
 
 impl ServerTls {
-    /// Built at bind time, so a bad certificate fails the bind rather than
-    /// every connection after the port is open.
-    pub(crate) fn new(material: ServerTlsMaterial, alpn: &[String]) -> Result<Self, ProviderError> {
-        let acceptor = acceptor(&material, alpn)?;
+    /// A server presenting `material` under `profile`, advertising `alpn` in
+    /// preference order. Built before the port is open, a bad certificate
+    /// fails there rather than on every connection after.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Tls`](crate::ErrorKind::Tls) when the material is not usable.
+    pub fn new(
+        profile: TlsProfile,
+        material: ServerTlsMaterial,
+        alpn: &[&str],
+    ) -> Result<Self, Error> {
+        let alpn: Vec<String> = alpn.iter().map(ToString::to_string).collect();
+        let acceptor = acceptor_for(profile, &material, &alpn)?;
         Ok(ServerTls {
+            profile,
             current: Arc::new(RwLock::new(acceptor)),
             material: Arc::new(Mutex::new(material)),
-            alpn: Arc::new(alpn.to_vec()),
+            alpn: Arc::new(alpn),
         })
     }
 
     /// The acceptor for the connection arriving now.
-    pub(crate) fn acceptor(&self) -> TlsAcceptor {
-        self.current.read().unwrap().clone()
+    #[must_use]
+    pub fn acceptor(&self) -> TlsAcceptor {
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
-    /// Replaces the configuration with `update` merged into it (D200). What
+    /// Replaces the configuration with `update` merged into it. What
     /// `update` leaves out keeps its current value. Checked before anything
     /// changes: on an error the server keeps serving what it had.
-    pub(crate) fn set(&self, update: SecureContext) -> Result<(), ProviderError> {
-        let mut material = self.material.lock().unwrap();
+    ///
+    /// # Errors
+    /// [`ErrorKind::Tls`](crate::ErrorKind::Tls) when the result is not usable.
+    pub fn set(&self, update: ServerTlsUpdate) -> Result<(), Error> {
+        let mut material = self.material.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = material.clone();
         if let Some(cert) = update.cert {
             next.cert = cert;
@@ -86,14 +107,14 @@ impl ServerTls {
         if let Some(key) = update.key {
             next.key = key;
         }
-        if let Some(ca) = update.ca {
+        if let Some(ca) = update.client_ca {
             next.client_ca = ca;
         }
         if let Some(crl) = update.crl {
             next.crl = crl;
         }
-        let acceptor = acceptor(&next, &self.alpn)?;
-        *self.current.write().unwrap() = acceptor;
+        let acceptor = acceptor_for(self.profile, &next, &self.alpn)?;
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = acceptor;
         *material = next;
         Ok(())
     }
@@ -104,44 +125,39 @@ impl ServerTls {
 /// `aws_lc_rs` is selected explicitly: leaving the process-default crypto
 /// provider ambiguous makes rustls panic at the first handshake, which is not
 /// a failure mode worth inheriting.
-fn acceptor(material: &ServerTlsMaterial, alpn: &[String]) -> Result<TlsAcceptor, ProviderError> {
-    acceptor_for(crate::tls_profile::current(), material, alpn)
-}
-
-/// [`acceptor`] under an explicit TLS profile (D271).
 fn acceptor_for(
-    profile: crate::tls_profile::TlsProfile,
+    profile: TlsProfile,
     material: &ServerTlsMaterial,
     alpn: &[String],
-) -> Result<TlsAcceptor, ProviderError> {
+) -> Result<TlsAcceptor, Error> {
     let certs = CertificateDer::pem_slice_iter(&material.cert)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(err)?;
+        .map_err(Error::tls)?;
     if certs.is_empty() {
-        return Err(err("no certificates found in the PEM cert"));
+        return Err(Error::tls("no certificates found in the PEM cert"));
     }
-    let key = PrivateKeyDer::from_pem_slice(&material.key).map_err(err)?;
-    let provider = crate::tls_profile::provider(profile);
-    // TLS 1.3 only (D271): see `tls_profile`.
+    let key = PrivateKeyDer::from_pem_slice(&material.key).map_err(Error::tls)?;
+    let provider = tls_profile::provider(profile);
+    // TLS 1.3 only: see `tls_profile`.
     let builder = ServerConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(crate::tls_profile::server_versions(profile))
-        .map_err(err)?;
+        .with_protocol_versions(tls_profile::server_versions(profile))
+        .map_err(Error::tls)?;
     let builder = if material.request_cert {
         builder.with_client_cert_verifier(client_verifier(material, provider)?)
     } else {
-        // Without `requestCert` these would do nothing, and a server whose
+        // Without `request_cert` these would do nothing, and a server whose
         // operator believes it checks client certificates and does not is the
         // failure worth refusing.
         if !material.client_ca.is_empty() || !material.crl.is_empty() {
-            return Err(err(
-                "ca and crl verify client certificates, which a server asks for only with \
-                 requestCert: true",
+            return Err(Error::tls(
+                "client_ca and crl verify client certificates, which a server asks for only with \
+                 request_cert",
             ));
         }
         builder.with_no_client_auth()
     };
     // Refuses a key that does not belong to the certificate.
-    let mut config = builder.with_single_cert(certs, key).map_err(err)?;
+    let mut config = builder.with_single_cert(certs, key).map_err(Error::tls)?;
     config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
@@ -150,14 +166,14 @@ fn acceptor_for(
 fn client_verifier(
     material: &ServerTlsMaterial,
     provider: Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
-) -> Result<Arc<dyn tokio_rustls::rustls::server::danger::ClientCertVerifier>, ProviderError> {
+) -> Result<Arc<dyn tokio_rustls::rustls::server::danger::ClientCertVerifier>, Error> {
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(&material.client_ca) {
-        roots.add(cert.map_err(err)?).map_err(err)?;
+        roots.add(cert.map_err(Error::tls)?).map_err(Error::tls)?;
     }
     if roots.is_empty() {
-        return Err(err(
-            "requestCert: true needs a ca: the CA client certificates must chain to",
+        return Err(Error::tls(
+            "request_cert needs a client_ca: the CA client certificates must chain to",
         ));
     }
     let crls = crls(&material.crl)?;
@@ -166,19 +182,17 @@ fn client_verifier(
         .allow_unknown_revocation_status()
         .enforce_revocation_expiration()
         .build()
-        .map_err(err)
+        .map_err(Error::tls)
 }
 
 /// The CRLs in a PEM `crl`. An empty value is none; a value with something in
 /// it but no CRL is an error, so a typo does not silently disable revocation.
-pub(crate) fn crls(
-    pem: &[u8],
-) -> Result<Vec<CertificateRevocationListDer<'static>>, ProviderError> {
+fn crls(pem: &[u8]) -> Result<Vec<CertificateRevocationListDer<'static>>, Error> {
     let crls = CertificateRevocationListDer::pem_slice_iter(pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(err)?;
+        .map_err(Error::tls)?;
     if crls.is_empty() && pem.iter().any(|b| !b.is_ascii_whitespace()) {
-        return Err(err("crl holds no X509 CRL block"));
+        return Err(Error::tls("crl holds no X509 CRL block"));
     }
     Ok(crls)
 }
@@ -188,12 +202,13 @@ mod tests {
     use std::sync::Arc;
 
     use tokio_rustls::TlsConnector;
+    use tokio_rustls::rustls::crypto::aws_lc_rs;
     use tokio_rustls::rustls::pki_types::ServerName;
     use tokio_rustls::rustls::{ClientConfig, NamedGroup, ProtocolVersion, version};
 
     use super::*;
-    use crate::tls_profile::TlsProfile;
-    use crate::trust::test_pki::Ca;
+    use crate::ClientIdentity;
+    use crate::test_pki::Ca;
 
     /// A handshake between a server under `server` and a client under
     /// `client` offering `versions`; the version and key exchange agreed, or
@@ -246,11 +261,11 @@ mod tests {
                     .with_root_certificates(roots)
                     .with_no_client_auth()
             }
-            None => crate::trust::client_config_for(
+            None => crate::trust::client_config(
                 client,
                 Arc::new(roots),
                 &[],
-                &es_runtime_providers::ClientIdentity::default(),
+                &ClientIdentity::default(),
                 &[],
             )
             .unwrap(),
@@ -334,12 +349,12 @@ mod tests {
         );
     }
 
-    /// An ML-DSA-87 authority and leaf (D278): both profiles serve and verify
+    /// An ML-DSA-87 authority and leaf: both profiles serve and verify
     /// them, `cnsa2` with ML-KEM-1024. The fixtures come from OpenSSL 3.5
     /// (`testdata/mldsa87/generate.sh`), so this is also interop.
     #[tokio::test]
     async fn an_ml_dsa_87_certificate_is_served_and_verified_under_both_profiles() {
-        // Embedded at compile time: a test needs no filesystem door (D180).
+        // Embedded at compile time: a test reads no file.
         let cert = include_str!("../testdata/mldsa87/localhost.pem").to_string();
         let key = include_str!("../testdata/mldsa87/localhost.key").to_string();
         let ca = rustls_pemfile_cert(include_str!("../testdata/mldsa87/ca.pem"));

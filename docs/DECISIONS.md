@@ -93,7 +93,8 @@ corpora and conformance scripts. Behaviour changes only through an entry here.
   no input makes an index panic. New code follows the lint.
 - **`git bisect`.** Imported commits hold ES-Runtime's files as they were and do
   not build here, nor does the merge that brings them in. Skip them:
-  `git bisect skip 4577c32..d31a984` (M1: the 15 imported commits and their merge).
+  `git bisect skip 4577c32..d31a984` (M1: the 15 imported commits and their merge)
+  and `git bisect skip 8467f64..6222bd1` (M2: 14 and their merge).
 
 *Rejected:* copying the files as a fresh start.
 
@@ -112,6 +113,57 @@ the stub, which would change ES-Runtime's behaviour on every connection.
 graph without dev-dependencies and allows only the crates of D2, D6, D7 and D9
 in it, so either one reaching a published crate fails `tsr deny`.
 `deny-dev.toml` holds the tests and the fuzz targets to their own list.
+
+## D14: What otf-http-net depends on
+2026-12-24. Beside the crates of D2, D6 and D7, `otf-http-net` uses `socket2`, to
+set the TCP keepalive time; tokio already brings it, so it adds nothing to the
+graph. `aws-lc-rs` is also used directly, for the stub resolver's random query
+ids. `rcgen` makes the certificates and revocation lists of the TLS tests and
+never ships (as D13).
+- **No `url` or `base64`.** A proxy URL is a scheme, credentials, a host and a
+  port. Reading that and encoding `Basic` credentials is about a hundred lines
+  here, against 30 more crates in what ships.
+- **No `unsafe` for Windows' name servers.** Reading them takes an `unsafe` system
+  call, so on Windows the caller finds them and passes them to the stub resolver.
+- **What dependencies read from the environment.** This crate reads no variable.
+  `aws-lc` reads `OPENSSL_ia32cap` (`OPENSSL_armcap` on Arm), which masks CPU
+  features, and tokio's runtime builder, which the caller runs, reads variables of
+  its own. None names a proxy, a certificate or a server.
+
+*Rejected:* `url` and `base64`, as ES-Runtime has; `getrandom`, a second source of
+randomness; allowing `unsafe` in one module.
+
+## D15: Happy Eyeballs staggers every address
+2026-12-24. Addresses alternate between the families and each starts 300 ms after
+the one before, or at once when an attempt fails (RFC 8305). ES-Runtime's code
+raced the two families once and tried the addresses inside a family strictly one
+after another, so one dead address held up the rest of its family until the
+system gave up on it.
+*Rejected:* keeping that behaviour, which the 30 s deadline would often cut off
+before the working address was tried.
+
+## D16: What changed in the code moved for otf-http-net
+2026-12-24. Beyond D14 and D15, `otf-http-net` differs from the ES-Runtime modules
+it came from in these ways.
+- **Checked by address.** ES-Runtime judges the host before it is resolved. The
+  connect check here is given the host and each address, so a caller can judge
+  either, and one refusal refuses the name (D4).
+- **One deadline** covers resolving, connecting, and a proxy's TLS and answer.
+  Before, connecting had none.
+- **Connections to a proxy** are made like any other: checked, raced, with
+  keepalive.
+- **Proxy URLs** need `://` and an ASCII host, and an IPv4 address is not
+  rewritten to its usual form. The target of a `CONNECT` must be an address or
+  have only the characters of a host name, since it goes into a request line.
+- **A proxy's unusable answer** is a Protocol or Limit error; only a refusal or a
+  closed connection is a Proxy error.
+- **The TLS profile is passed in** instead of being set once for the process.
+- **The trust store** takes certificates and revocation lists as values. A list
+  that cannot be read is refused when it is given.
+- **Left in ES-Runtime,** with their tests: reading flags, environment variables
+  and files (`TlsProfile::parse`, `Proxies::from_flags` and `from_flags_or_env`,
+  `TrustSource`, and the date checks on loading), the Windows name servers, and
+  the reader that describes a peer's certificate the way Node does.
 
 ---
 

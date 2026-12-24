@@ -32,7 +32,7 @@ HTTP client or server can use it.
 | Crate | Holds | Depends on |
 |---|---|---|
 | `otf-http-proto` | Sans-I/O state machines: header fields and dates, HTTP/1.1 (requests, responses, chunked coding), HTTP/2 (frames, HPACK, connection and streams), WebSocket framing. Later QUIC and HTTP/3 (QPACK) | nothing |
-| `otf-http-net` | Name resolution, TCP with Happy Eyeballs, proxies, TLS client and server configuration, the trust store | `tokio`, `rustls`, `tokio-rustls`, `webpki-roots` |
+| `otf-http-net` | Name resolution, TCP with Happy Eyeballs, proxies, TLS client and server configuration, the trust store | `tokio`, `socket2`, `rustls`, `tokio-rustls`, `aws-lc-rs`, `webpki-roots` |
 | `otf-http-client` | Connection pools, requests over HTTP/1.1 and HTTP/2, redirects, decompression, the WebSocket client | `-proto`, `-net`, `otf-compress` |
 | `otf-http-server` | Server connections over HTTP/1.1 and HTTP/2, protocol choice, WebSocket upgrades | `-proto`, `-net` |
 
@@ -62,21 +62,32 @@ The caller picks one of two resolvers:
 
 - **System:** the operating system's resolver (`getaddrinfo`).
 - **Stub:** the project's own stub resolver, asking name servers the caller gives
-  (or the system's configured ones). Each question has a random id and a fresh
-  port; a reply counts only if its id, question and source match. A truncated
-  reply is asked again over TCP. Every wait has a deadline. No search domains, no
-  cache.
+  or, on Unix, the ones in `/etc/resolv.conf`. Each question has a random id and a
+  fresh port; a reply counts only if its id, question and source match. A
+  truncated reply is asked again over TCP. Every wait has a deadline. No search
+  domains, no cache, no hosts file.
+  - It also looks up single record types: A, AAAA, CAA, CNAME, MX, NAPTR, NS, PTR,
+    SOA, SRV and TXT.
+  - To connect, it asks for AAAA and A at once. When one family has answered, the
+    other has 50 ms left. `localhost` and names under it are the loopback
+    addresses and are never asked about (RFC 6761).
+
+International host names are given in their `xn--` form.
 
 A sandboxed process with no file access uses the stub with servers it is given.
 
 ### 4.2 TCP
 
 - Happy Eyeballs (RFC 8305): IPv6 and IPv4 addresses are tried in turn, the next
-  starting 300 ms after the last.
-- A connection attempt has a deadline (default 30 s). TCP keepalive is on (60 s).
+  starting 300 ms after the last, or at once when one fails. The first to connect
+  wins and the others are closed.
+- Connecting has a deadline (default 30 s), from resolving the name to the last
+  address or a proxy's answer. TCP keepalive is on (60 s), and Nagle's algorithm
+  is off.
 - The connect check ([§5](#5-what-the-caller-decides)) runs on every resolved
   address before connecting, so a name that resolves to a forbidden address is
-  refused even if another of its addresses is allowed.
+  refused even if another of its addresses is allowed. An IPv4-mapped IPv6 address
+  is checked as the IPv4 address it reaches.
 
 ### 4.3 Proxies
 
@@ -85,7 +96,12 @@ A sandboxed process with no file access uses the stub with servers it is given.
 - Credentials come from the proxy URL's userinfo and leave only as a
   `Proxy-Authorization` value. A proxy displays as `scheme://host:port`, never
   with its credentials.
-- Which targets bypass the proxy is the caller's list.
+- A proxy is `http://` or `https://`, a host and an optional port.
+- Which targets bypass the proxy is the caller's list: domains with their
+  subdomains, addresses, address blocks, or everything. Loopback always does.
+- The connect check is asked about the proxy's addresses, and about a target given
+  as an address. A target given by name is resolved by the proxy, out of the
+  check's sight.
 
 ### 4.4 TLS
 
@@ -111,7 +127,7 @@ The project has no defaults that reach outside the process on their own.
 
 | Hook or option | Called | ES-Runtime uses it for | The browser uses it for |
 |---|---|---|---|
-| **Connect check** | for each resolved address, before connecting | the host allowlist | no private or loopback addresses from internet pages |
+| **Connect check** | for each resolved address, before connecting, with the host it came from and whether it is the target's or a proxy's | the host allowlist | no private or loopback addresses from internet pages |
 | **Redirect check** | for each redirect, with the old and new request | `fetch`'s `follow`, `manual` and `error` | the HTTPS upgrade and mixed-content rules |
 | **Trust store** | at connection setup | `--tls-ca`, `--tls-crl` | the bundled roots |
 | **Proxy** | at connection setup | `--proxy`, `--no-proxy` | none, or the user's setting |
@@ -179,7 +195,7 @@ Each crate returns its own error type, with a kind the caller can match:
 | Connect | refused, unreachable, timed out |
 | Denied | a connect or redirect check said no |
 | Tls | handshake failed, certificate not trusted, revoked |
-| Proxy | the proxy refused the tunnel |
+| Proxy | the proxy refused the tunnel, or its URL is not usable |
 | Protocol | malformed bytes from the peer |
 | Limit | a limit in §8 was passed |
 | Cancelled | the caller cancelled |

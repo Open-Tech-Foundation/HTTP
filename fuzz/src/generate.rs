@@ -338,3 +338,102 @@ pub fn h2_session(rng: &mut Rng) -> Vec<u8> {
     }
     out
 }
+
+/// A proxy's answer to `CONNECT`, and perhaps the target's first bytes.
+pub fn connect_answer(rng: &mut Rng) -> Vec<u8> {
+    let mut out = format!("HTTP/1.{} {}", rng.below(2), 100 + rng.below(500)).into_bytes();
+    if !rng.one_in(4) {
+        out.push(b' ');
+        out.extend(rng.string(VALUE, 0, 20));
+    }
+    out.extend(b"\r\n");
+    field_lines(rng, &mut out);
+    out.extend(b"\r\n");
+    out.extend(rng.bytes(8));
+    out
+}
+
+/// A DNS response whose question is the one the target asks, with records of
+/// that type and others.
+pub fn dns_response(rng: &mut Rng) -> Vec<u8> {
+    const TYPES: [u16; 11] = [1, 2, 5, 6, 12, 15, 16, 28, 33, 35, 257];
+    let asked = TYPES[rng.below(TYPES.len())];
+    let answers = 1 + rng.below(4);
+    let mut out = vec![rng.below(256) as u8, rng.below(256) as u8];
+    // A response, sometimes truncated or carrying a failure.
+    out.push(0x80 | if rng.one_in(12) { 2 } else { 0 });
+    out.push(if rng.one_in(12) { rng.below(16) as u8 } else { 0x80 });
+    out.extend([0, 1, 0, answers as u8, 0, 0, 0, 0]);
+    dns_labels(rng, &mut out);
+    out.push(0);
+    out.extend(asked.to_be_bytes());
+    out.extend([0, 1]);
+    for _ in 0..answers {
+        let kind = if rng.one_in(4) { TYPES[rng.below(TYPES.len())] } else { asked };
+        dns_name(rng, &mut out);
+        out.extend(kind.to_be_bytes());
+        out.extend([0, 1, 0, 0, 0, 60]);
+        let mut data = Vec::new();
+        match kind {
+            1 => data.extend((0..4).map(|_| rng.below(256) as u8)),
+            28 => data.extend((0..16).map(|_| rng.below(256) as u8)),
+            2 | 5 | 12 => dns_name(rng, &mut data),
+            6 => {
+                dns_name(rng, &mut data);
+                dns_name(rng, &mut data);
+                data.extend((0..20).map(|_| rng.below(256) as u8));
+            }
+            15 => {
+                data.extend([0, 10]);
+                dns_name(rng, &mut data);
+            }
+            16 => (0..1 + rng.below(3)).for_each(|_| dns_string(rng, &mut data)),
+            33 => {
+                data.extend([0, 1, 0, 2, 1, 187]);
+                dns_name(rng, &mut data);
+            }
+            35 => {
+                data.extend([0, 1, 0, 2]);
+                (0..3).for_each(|_| dns_string(rng, &mut data));
+                dns_name(rng, &mut data);
+            }
+            _ => {
+                data.extend([if rng.one_in(2) { 128 } else { 0 }, 5]);
+                data.extend(b"issue");
+                data.extend(rng.string(VALUE, 0, 20));
+            }
+        }
+        out.extend((data.len() as u16).to_be_bytes());
+        out.extend(data);
+    }
+    out
+}
+
+fn dns_labels(rng: &mut Rng, out: &mut Vec<u8>) {
+    for _ in 0..1 + rng.below(4) {
+        dns_label(rng, out);
+    }
+}
+
+fn dns_label(rng: &mut Rng, out: &mut Vec<u8>) {
+    let label = rng.string(LOWER, 1, 12);
+    out.push(label.len() as u8);
+    out.extend(label);
+}
+
+/// A name: whole, or ending in a pointer to the question's.
+fn dns_name(rng: &mut Rng, out: &mut Vec<u8>) {
+    if rng.one_in(2) {
+        dns_labels(rng, out);
+        out.push(0);
+    } else {
+        (0..rng.below(3)).for_each(|_| dns_label(rng, out));
+        out.extend([0xc0, 12]);
+    }
+}
+
+fn dns_string(rng: &mut Rng, out: &mut Vec<u8>) {
+    let text = rng.bytes(20);
+    out.push(text.len() as u8);
+    out.extend(text);
+}

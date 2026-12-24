@@ -15,7 +15,17 @@ ignore = []
 # we add can fail its gate.
 version = 2
 confidence-threshold = 0.9
-allow = ["Apache-2.0"]
+allow = [
+    "Apache-2.0",
+    # tokio and what it brings.
+    "MIT",
+    # aws-lc, rustls-webpki and untrusted.
+    "ISC",
+    # subtle, and parts of aws-lc.
+    "BSD-3-Clause",
+    # The Mozilla root certificates, which are data.
+    "CDLA-Permissive-2.0",
+]
 # Our own crates are not published yet; they carry the workspace licence.
 private = { ignore = false }
 
@@ -26,17 +36,46 @@ wildcards = "deny"
 # wildcards.
 allow-wildcard-paths = true
 # Only these crates may be in the graph; any other fails, which is what keeps
-# out the test-only crates (D13) and everything docs/DECISIONS.md rejects (hyper, h2, httparse, tungstenite,
-# flate2, brotli, the platform verifier). What these bring with them is listed
-# when a milestone first uses them, so each new crate is a reviewed line.
+# out the test-only crates (D13) and everything docs/DECISIONS.md rejects (hyper,
+# h2, httparse, tungstenite, flate2, brotli, the platform verifier). What these
+# bring with them is listed when a milestone first uses them, so each new crate
+# is a reviewed line.
 allow = [
     "otf-http-proto",
-    # D2: the only I/O dependency.
+    "otf-http-net",
+    # D2: the only I/O dependency, and what it brings.
     "tokio",
-    # D6: TLS.
+    "bytes",
+    "libc",
+    "mio",
+    "pin-project-lite",
+    "wasi",
+    "windows-link",
+    "windows-sys",
+    # D14: the TCP keepalive time. tokio brings it too.
+    "socket2",
+    # D6: TLS, and what it brings.
     "rustls",
     "tokio-rustls",
     "aws-lc-rs",
+    "once_cell",
+    "rustls-pki-types",
+    "rustls-webpki",
+    "subtle",
+    "untrusted",
+    "zeroize",
+    # aws-lc's C code, and what builds it (not in the result).
+    "aws-lc-sys",
+    "cc",
+    "cfg-if",
+    "cmake",
+    "dunce",
+    "find-msvc-tools",
+    "getrandom",
+    "jobserver",
+    "pkg-config",
+    "r-efi",
+    "shlex",
     # D7: the bundled Mozilla roots.
     "webpki-roots",
     # D9: decompression.

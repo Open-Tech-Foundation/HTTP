@@ -6,7 +6,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use es_runtime_providers::DnsRecord;
+use super::Record;
 
 /// The UDP payload size offered in EDNS0: the size the 2020 DNS flag day
 /// settled on, which no path fragments.
@@ -19,24 +19,6 @@ const TYPE_OPT: u16 = 41;
 const MAX_NAME: usize = 255;
 /// How many compression pointers one name may follow.
 const MAX_POINTERS: usize = 64;
-
-/// The record types `resolveDns` asks for.
-pub(crate) fn type_code(name: &str) -> Option<u16> {
-    Some(match name {
-        "A" => 1,
-        "NS" => 2,
-        "CNAME" => 5,
-        "SOA" => 6,
-        "PTR" => 12,
-        "MX" => 15,
-        "TXT" => 16,
-        "AAAA" => 28,
-        "SRV" => 33,
-        "NAPTR" => 35,
-        "CAA" => 257,
-        _ => return None,
-    })
-}
 
 /// Why a name cannot be asked about, or a response cannot be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +89,7 @@ fn encode_name(out: &mut Vec<u8>, name: &str) -> Result<(), WireError> {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Answer {
     /// The records of the type asked for; empty when the name has none.
-    Records(Vec<DnsRecord>),
+    Records(Vec<Record>),
     /// NXDOMAIN: the name does not exist.
     NoSuchName,
     /// The response was cut short: ask again over TCP.
@@ -177,7 +159,7 @@ pub(crate) fn response(
     Ok(Some(Answer::Records(records)))
 }
 
-fn rdata(bytes: &[u8], start: usize, end: usize, rtype: u16) -> Result<DnsRecord, WireError> {
+fn rdata(bytes: &[u8], start: usize, end: usize, rtype: u16) -> Result<Record, WireError> {
     let data = &bytes[start..end];
     let mut r = Reader {
         bytes: &bytes[..end],
@@ -186,16 +168,16 @@ fn rdata(bytes: &[u8], start: usize, end: usize, rtype: u16) -> Result<DnsRecord
     let record = match rtype {
         1 => {
             let octets: [u8; 4] = data.try_into().map_err(|_| short("an A record"))?;
-            DnsRecord::Text(Ipv4Addr::from(octets).to_string())
+            Record::Text(Ipv4Addr::from(octets).to_string())
         }
         28 => {
             let octets: [u8; 16] = data.try_into().map_err(|_| short("an AAAA record"))?;
-            DnsRecord::Text(Ipv6Addr::from(octets).to_string())
+            Record::Text(Ipv6Addr::from(octets).to_string())
         }
-        2 | 5 | 12 => DnsRecord::Text(name_in(bytes, &mut r.pos, end)?),
+        2 | 5 | 12 => Record::Text(name_in(bytes, &mut r.pos, end)?),
         15 => {
             let preference = r.u16()?;
-            DnsRecord::Mx {
+            Record::Mx {
                 preference,
                 exchange: name_in(bytes, &mut r.pos, end)?,
             }
@@ -205,13 +187,13 @@ fn rdata(bytes: &[u8], start: usize, end: usize, rtype: u16) -> Result<DnsRecord
             while r.pos < end {
                 strings.push(r.character_string()?);
             }
-            DnsRecord::Txt(strings)
+            Record::Txt(strings)
         }
         33 => {
             let priority = r.u16()?;
             let weight = r.u16()?;
             let port = r.u16()?;
-            DnsRecord::Srv {
+            Record::Srv {
                 priority,
                 weight,
                 port,
@@ -227,7 +209,7 @@ fn rdata(bytes: &[u8], start: usize, end: usize, rtype: u16) -> Result<DnsRecord
                 reason = "RFC 1035 calls these signed 32-bit"
             )]
             let (refresh, retry, expire) = (r.u32()? as i32, r.u32()? as i32, r.u32()? as i32);
-            DnsRecord::Soa {
+            Record::Soa {
                 mname,
                 rname,
                 serial,
@@ -243,7 +225,7 @@ fn rdata(bytes: &[u8], start: usize, end: usize, rtype: u16) -> Result<DnsRecord
             let flags = r.character_string()?;
             let services = r.character_string()?;
             let regexp = r.character_string()?;
-            DnsRecord::Naptr {
+            Record::Naptr {
                 order,
                 preference,
                 flags,
@@ -257,7 +239,7 @@ fn rdata(bytes: &[u8], start: usize, end: usize, rtype: u16) -> Result<DnsRecord
             let tag_len = usize::from(r.u8()?);
             let tag = r.take(tag_len)?;
             let value = &bytes[r.pos..end];
-            DnsRecord::Caa {
+            Record::Caa {
                 critical: flags & 0x80 != 0,
                 tag: String::from_utf8_lossy(tag).into_owned(),
                 value: String::from_utf8_lossy(value).into_owned(),
@@ -387,22 +369,27 @@ impl<'a> Reader<'a> {
 /// or is refused, and nothing panics. The id, name and type expected are
 /// taken from the input's own header and question, so that random bytes reach
 /// the record readers rather than stopping at "not this question".
-#[cfg(feature = "fuzzing")]
-pub fn fuzz(bytes: &[u8]) {
+///
+/// True when it held at least one record.
+#[cfg(fuzzing)]
+pub fn fuzz(bytes: &[u8]) -> bool {
     let Some(id) = bytes.get(..2).map(|b| u16::from_be_bytes([b[0], b[1]])) else {
-        return;
+        return false;
     };
     let mut pos = HEADER;
     let Ok(name) = read_name(bytes, &mut pos) else {
-        return;
+        return false;
     };
     let Some(qtype) = bytes
         .get(pos..pos + 2)
         .map(|b| u16::from_be_bytes([b[0], b[1]]))
     else {
-        return;
+        return false;
     };
-    let _ = response(bytes, id, &name, qtype);
+    matches!(
+        response(bytes, id, &name, qtype),
+        Ok(Some(Answer::Records(records))) if !records.is_empty()
+    )
 }
 
 #[cfg(test)]
@@ -483,35 +470,31 @@ mod tests {
         naptr.extend_from_slice(b"E2U+sip");
         naptr.push(0);
         naptr.push(0);
-        let cases: Vec<(u16, Vec<u8>, DnsRecord)> = vec![
-            (1, vec![192, 0, 2, 1], DnsRecord::Text("192.0.2.1".into())),
+        let cases: Vec<(u16, Vec<u8>, Record)> = vec![
+            (1, vec![192, 0, 2, 1], Record::Text("192.0.2.1".into())),
             (
                 28,
                 vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-                DnsRecord::Text("2001:db8::1".into()),
+                Record::Text("2001:db8::1".into()),
             ),
             (
                 5,
                 name("alias.example.com"),
-                DnsRecord::Text("alias.example.com.".into()),
+                Record::Text("alias.example.com.".into()),
             ),
             (
                 15,
                 mx,
-                DnsRecord::Mx {
+                Record::Mx {
                     preference: 10,
                     exchange: "mail.example.com.".into(),
                 },
             ),
-            (
-                16,
-                txt,
-                DnsRecord::Txt(vec!["hello".into(), "world".into()]),
-            ),
+            (16, txt, Record::Txt(vec!["hello".into(), "world".into()])),
             (
                 33,
                 srv,
-                DnsRecord::Srv {
+                Record::Srv {
                     priority: 10,
                     weight: 5,
                     port: 27017,
@@ -521,7 +504,7 @@ mod tests {
             (
                 257,
                 caa,
-                DnsRecord::Caa {
+                Record::Caa {
                     critical: true,
                     tag: "issue".into(),
                     value: "letsencrypt.org".into(),
@@ -530,7 +513,7 @@ mod tests {
             (
                 6,
                 soa,
-                DnsRecord::Soa {
+                Record::Soa {
                     mname: "ns1.example.com.".into(),
                     rname: "admin.example.com.".into(),
                     serial: 1,
@@ -543,7 +526,7 @@ mod tests {
             (
                 35,
                 naptr,
-                DnsRecord::Naptr {
+                Record::Naptr {
                     order: 100,
                     preference: 10,
                     flags: "u".into(),
@@ -573,7 +556,7 @@ mod tests {
         );
         assert_eq!(
             response(&bytes, 7, "www.example.com", 1).unwrap(),
-            Some(Answer::Records(vec![DnsRecord::Text("192.0.2.9".into())]))
+            Some(Answer::Records(vec![Record::Text("192.0.2.9".into())]))
         );
     }
 

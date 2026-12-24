@@ -17,5 +17,12 @@ All notable changes to this project are recorded here. The format follows
 - Fuzz targets for every parser, moved from ES-Runtime. Each reports how many of
   its inputs reach what it tests, and fails under 20%; five now also write
   well-formed messages, since blind mutation rarely got past the first check.
+- `otf-http-net`, moved from ES-Runtime with its history: the system and stub
+  resolvers, TCP connections, HTTP proxies, TLS configuration for clients and
+  servers in two profiles, and the trust store. It has its own error type and a
+  connect check run on every resolved address. What differs from ES-Runtime's code
+  is in D14 to D16 of `docs/DECISIONS.md`; the main one is that Happy Eyeballs now
+  staggers every address, not only the two families.
+- Fuzz targets for DNS responses and for a proxy's answer to `CONNECT`.
 - `tsr deny` checks what ships apart from what only tests and fuzz targets use,
   so a test-only crate cannot reach a published one.

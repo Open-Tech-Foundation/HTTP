@@ -11,7 +11,7 @@ pass. Tick a task in the same change that finishes it. Each milestone is one
 |---|---|---|
 | [M0](#m0-foundations) | Repository and checks | Done |
 | [M1](#m1-protocol-core) | `otf-http-proto`, moved with its history | Done |
-| [M2](#m2-connecting) | `otf-http-net` | — |
+| [M2](#m2-connecting) | `otf-http-net` | Done |
 | [M3](#m3-client) | `otf-http-client`; the browser can load pages | — |
 | [M4](#m4-server) | `otf-http-server` | — |
 | [Switch](#es-runtime-switches) | ES-Runtime runs on the four crates | — |
@@ -55,18 +55,17 @@ unchanged; every fuzz target runs with a reach of at least 20%.
 
 ## M2: Connecting
 
-- [ ] Name resolution: the system resolver, and the stub resolver moved from
-      ES-Runtime's `dns` module with its `dns` fuzz target (SPEC §4.1; D12 must be
-      accepted first)
-- [ ] TCP with Happy Eyeballs, from ES-Runtime's `tcp_connect.rs`
-- [ ] Proxies, from `proxy.rs`
-- [ ] TLS: client and server configuration, the two profiles, mutual TLS,
+- [x] Name resolution: the system resolver, and the stub resolver moved from
+      ES-Runtime's `dns` module with its `dns` fuzz target (SPEC §4.1)
+- [x] TCP with Happy Eyeballs, from ES-Runtime's `tcp_connect.rs`
+- [x] Proxies, from `proxy.rs`
+- [x] TLS: client and server configuration, the two profiles, mutual TLS,
       revocation lists, from `tls.rs`, `tls_profile.rs` and `tls_facts.rs`
-- [ ] The trust store type and the bundled roots, from `trust.rs`; loading from
+- [x] The trust store type and the bundled roots, from `trust.rs`; loading from
       files and flags stays in ES-Runtime
-- [ ] The connect check runs per resolved address (D4), with tests for a name
+- [x] The connect check runs per resolved address (D4), with tests for a name
       resolving to one allowed and one forbidden address
-- [ ] Its own error type (SPEC §9)
+- [x] Its own error type (SPEC §9)
 
 **Done when:** each moved module's tests pass here; TLS handshakes are tested in
 both profiles, with mutual TLS and a revoked certificate; no environment variable

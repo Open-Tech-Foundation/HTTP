@@ -1,26 +1,25 @@
-//! The process's TLS profile (D271): which versions, key exchanges, cipher
-//! suites and signature algorithms every TLS client and server offers.
+//! TLS profiles: which versions, key exchanges, cipher
+//! suites and signature algorithms a TLS client or server offers.
 //!
 //! **Default.** Servers speak TLS 1.3 only; clients offer 1.3 and fall back to
 //! 1.2, since the far end is not ours to choose. Key exchange prefers the
 //! hybrid X25519MLKEM768.
 //!
-//! **CNSA 2.0** (`--tls-profile=cnsa2`). For deployments that must meet the
+//! **CNSA 2.0.** For deployments that must meet the
 //! NSA's Commercial National Security Algorithm Suite 2.0: TLS 1.3 only in
 //! both directions, ML-KEM-1024 key exchange, AES-256-GCM with SHA-384, and
 //! certificates and handshakes signed with ML-DSA-87 — CNSA 2.0's signature —
 //! or, while public authorities do not issue ML-DSA certificates, CNSA 1.0's
-//! P-384 or RSA over SHA-384/512 (D278). A peer without these
+//! P-384 or RSA over SHA-384/512. A peer without these
 //! fails the handshake rather than falling back.
 
 use std::sync::{Arc, OnceLock};
 
-use es_runtime_providers::ProviderError;
 use tokio_rustls::rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs};
 use tokio_rustls::rustls::pki_types::{SignatureVerificationAlgorithm, alg_id};
 use tokio_rustls::rustls::{SignatureScheme, SupportedProtocolVersion, version};
 
-/// Which algorithms TLS offers, process-wide.
+/// Which algorithms TLS offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TlsProfile {
     /// Broad compatibility, post-quantum hybrid key exchange preferred.
@@ -29,39 +28,6 @@ pub enum TlsProfile {
     /// CNSA 2.0: TLS 1.3, ML-KEM-1024, AES-256-GCM-SHA384, ML-DSA-87 or
     /// P-384/RSA-SHA384+.
     Cnsa2,
-}
-
-impl TlsProfile {
-    /// Parses a `--tls-profile` value.
-    pub fn parse(value: &str) -> Result<TlsProfile, String> {
-        match value {
-            "default" => Ok(TlsProfile::Default),
-            "cnsa2" => Ok(TlsProfile::Cnsa2),
-            other => Err(format!(
-                "unknown --tls-profile value: {other} (expected default or cnsa2)"
-            )),
-        }
-    }
-}
-
-static PROFILE: OnceLock<TlsProfile> = OnceLock::new();
-
-/// Sets the process's profile. Once: a second, different value is refused,
-/// so no connection is ever built under one profile and checked under another.
-pub fn set_tls_profile(profile: TlsProfile) -> Result<(), ProviderError> {
-    let set = *PROFILE.get_or_init(|| profile);
-    if set == profile {
-        Ok(())
-    } else {
-        Err(ProviderError::Other(format!(
-            "the TLS profile is already {set:?}"
-        )))
-    }
-}
-
-/// The process's profile; `Default` when none was set.
-pub(crate) fn current() -> TlsProfile {
-    PROFILE.get().copied().unwrap_or_default()
 }
 
 /// The crypto provider for `profile`.
@@ -96,7 +62,7 @@ pub(crate) fn client_versions(profile: TlsProfile) -> &'static [&'static Support
 }
 
 /// The signature schemes CNSA allows for a handshake and a certificate chain:
-/// CNSA 2.0's ML-DSA-87, and CNSA 1.0's for the transition (D278).
+/// CNSA 2.0's ML-DSA-87, and CNSA 1.0's for the transition.
 const CNSA_SCHEMES: [SignatureScheme; 6] = [
     SignatureScheme::ML_DSA_87,
     SignatureScheme::ECDSA_NISTP384_SHA384,
@@ -195,16 +161,5 @@ mod tests {
         for (scheme, algorithms) in algorithms.mapping {
             assert!(!algorithms.is_empty(), "{scheme:?} has no algorithm left");
         }
-    }
-
-    #[test]
-    fn a_profile_value_parses_or_names_the_choices() {
-        assert_eq!(TlsProfile::parse("cnsa2"), Ok(TlsProfile::Cnsa2));
-        assert_eq!(TlsProfile::parse("default"), Ok(TlsProfile::Default));
-        assert!(
-            TlsProfile::parse("cnsa")
-                .unwrap_err()
-                .contains("default or cnsa2")
-        );
     }
 }
