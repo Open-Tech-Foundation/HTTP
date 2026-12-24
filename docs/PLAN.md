@@ -29,7 +29,7 @@ on the new crates is part of each "Done when".
 - [x] Licence (Apache-2.0), `README.md`, `AGENTS.md`, `CHANGELOG.md`
 - [x] Workspace: edition 2024, `rust-version = "1.98.1"`, `unsafe_code = "forbid"`,
       the org's clippy and rustfmt settings
-- [ ] `tasks.toml` with `fmt`, `clippy`, `test`, `doc`, `deny`, `msrv`, `fuzz`
+- [x] `tasks.toml` with `fmt`, `clippy`, `test`, `doc`, `deny`, `msrv`, `fuzz`
       and `ci`; CI runs `tsr ci`
 - [x] `deny.toml` allowing only the dependencies of D2, D6, D7 and D9
 - [x] Add `otf-http-*` to `../scripts/link-local.sh`, so ES-Runtime and the
@@ -41,7 +41,7 @@ on the new crates is part of each "Done when".
 
 - [x] Move ES-Runtime's `crates/http` (`es-runtime-http`) to
       `crates/otf-http-proto` **with its git history**, renamed
-- [ ] Move its fuzz targets (`http_h1_request`, `http_h1_response`,
+- [x] Move its fuzz targets (`http_h1_request`, `http_h1_response`,
       `http_h1_chunked`, `hpack`, `h2_frame`, `h2_server`, `ws_frame`) with their
       seeds, and report each target's reach
 - [x] Move the corpus scripts and vendored cases: llhttp,

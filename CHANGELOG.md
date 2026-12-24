@@ -14,3 +14,6 @@ All notable changes to this project are recorded here. The format follows
   history. Only the crate's name changed.
 - The llhttp and hpack-test-case corpora and RFC 7541's vectors, with tasks that
   run the whole HPACK corpus and check the generated tables against the RFC.
+- Fuzz targets for every parser, moved from ES-Runtime. Each reports how many of
+  its inputs reach what it tests, and fails under 20%; five now also write
+  well-formed messages, since blind mutation rarely got past the first check.

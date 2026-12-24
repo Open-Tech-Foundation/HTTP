@@ -54,6 +54,11 @@ run = "cargo test -p otf-http-proto --test hpack_test_case -- --nocapture"
 [tasks."hpack:check"]
 run = "./scripts/check-hpack-tables.sh"
 
+# A short run per target: a regression gate, not a discovery campaign. Needs
+# cargo-fuzz and nightly.
+[tasks.fuzz]
+run = "./scripts/fuzz.sh"
+
 # What a pull request must pass, needing nothing beyond a Rust toolchain.
 # `msrv`, `deny`, `test:hpack`, `hpack:check` and `fuzz` need extra tools or a
 # download and run as their own CI jobs.
