@@ -7,7 +7,7 @@
 //! the status the server answers before closing. Nothing is copied: the head
 //! is returned as [`Span`]s into the caller's buffer.
 //!
-//! Strictness, by design (DECISIONS D217):
+//! Strictness, by design:
 //! - Lines end in CRLF. A bare LF or a bare CR is refused rather than
 //!   tolerated, since leniency here is where parsers come to disagree.
 //! - HTTP/1.1 only. `HTTP/1.0` and every other version get `505`.
@@ -31,8 +31,8 @@ pub struct Limits {
 }
 
 impl Default for Limits {
-    /// The server's current limits: 100 fields, and a head as large as the
-    /// connection buffer it replaces allowed.
+    /// 100 fields, a head of 8 KiB plus 4 KiB for each of them, and a
+    /// request-target of 65,534 bytes.
     fn default() -> Self {
         Limits {
             max_head_bytes: 8192 + 4096 * 100,
@@ -219,6 +219,10 @@ pub fn parse_request(
     // so a bare one anywhere is refused by the checks that follow.
 
     // ---- request line ----------------------------------------------------
+    #[allow(
+        clippy::expect_used,
+        reason = "the blank line that ends the head was found"
+    )]
     let line_end = start + line_end_at(&buf[start..])?.expect("a head has a line");
     let (method, target) = parse_request_line(buf, start, line_end, limits)?;
 

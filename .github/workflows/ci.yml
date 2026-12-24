@@ -38,6 +38,21 @@ jobs:
       # The task installs 1.98.1 itself, so it runs the same way locally.
       - run: tsr msrv
 
+  # Every story of the hpack-test-case corpus, and the generated HPACK tables
+  # against the RFC's text. Both download what they check.
+  hpack:
+    name: hpack corpus and tables
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-tsr
+      - run: tsr test:hpack
+      - run: tsr hpack:check
+
   deny:
     name: cargo deny
     runs-on: ubuntu-latest

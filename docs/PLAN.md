@@ -9,8 +9,8 @@ pass. Tick a task in the same change that finishes it. Each milestone is one
 
 | Milestone | Result | Status |
 |---|---|---|
-| [M0](#m0-foundations) | Repository and checks | — |
-| [M1](#m1-protocol-core) | `otf-http-proto`, moved with its history | — |
+| [M0](#m0-foundations) | Repository and checks | Done |
+| [M1](#m1-protocol-core) | `otf-http-proto`, moved with its history | Moved; ES-Runtime's switch and h11's cases are left |
 | [M2](#m2-connecting) | `otf-http-net` | — |
 | [M3](#m3-client) | `otf-http-client`; the browser can load pages | — |
 | [M4](#m4-server) | `otf-http-server` | — |
@@ -39,15 +39,17 @@ on the new crates is part of each "Done when".
 
 ## M1: Protocol core
 
-- [ ] Move ES-Runtime's `crates/http` (`es-runtime-http`) to
+- [x] Move ES-Runtime's `crates/http` (`es-runtime-http`) to
       `crates/otf-http-proto` **with its git history**, renamed
 - [ ] Move its fuzz targets (`http_h1_request`, `http_h1_response`,
       `http_h1_chunked`, `hpack`, `h2_frame`, `h2_server`, `ws_frame`) with their
       seeds, and report each target's reach
-- [ ] Move the corpus scripts and vendored cases: llhttp, h11,
+- [x] Move the corpus scripts and vendored cases: llhttp,
       `scripts/fetch-hpack-test-case.sh`, `scripts/gen-hpack-tables.py`, RFC 7541
       Appendix C
-- [ ] Public API documented; no ES-Runtime names left in it
+- [ ] h11's test cases: ES-Runtime planned them but never vendored them, so there
+      was nothing to move
+- [x] Public API documented; no ES-Runtime names left in it
 
 **Done when:** every test and corpus case that passed in ES-Runtime passes here
 unchanged; every fuzz target runs with a reach of at least 20%; ES-Runtime builds

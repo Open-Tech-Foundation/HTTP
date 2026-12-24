@@ -15,6 +15,10 @@ license = "Apache-2.0"
 repository = "https://github.com/Open-Tech-Foundation/HTTP"
 authors = ["Open Tech Foundation <https://opentechf.org> and its contributors"]
 
+[workspace.dependencies]
+# Test-only: reads the hpack-test-case corpus.
+serde_json = "1.0.157"
+
 [workspace.lints.rust]
 missing_docs = "deny"
 unsafe_code = "forbid"

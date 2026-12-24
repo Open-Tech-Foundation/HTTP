@@ -168,6 +168,7 @@ impl Table {
 
     fn evict_to(&mut self, limit: usize) {
         while self.size > limit {
+            #[allow(clippy::expect_used, reason = "a non-zero size means an entry is left")]
             let (n, v) = self.entries.pop_back().expect("size counts entries");
             self.size -= n.len() + v.len() + ENTRY_OVERHEAD;
         }

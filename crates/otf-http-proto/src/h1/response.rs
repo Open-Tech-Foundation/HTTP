@@ -138,6 +138,10 @@ pub fn parse_response(
     if len > limits.max_head_bytes {
         return Err(ResponseError::HeadTooLarge);
     }
+    #[allow(
+        clippy::expect_used,
+        reason = "the blank line that ends the head was found"
+    )]
     let line_end = line_end_at(buf)?.expect("a head has a line");
     let (status, reason) = parse_status_line(&buf[..line_end])?;
     parse_field_lines(buf, line_end + 2, end + 2, limits, fields)?;

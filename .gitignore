@@ -28,3 +28,6 @@ rustc-ice-*.txt
 /fuzz/artifacts/
 /fuzz/coverage/
 /fuzz/target/
+
+# The whole hpack-test-case corpus, fetched by scripts/fetch-hpack-test-case.sh.
+/crates/otf-http-proto/tests/corpus/hpack-test-case-full/

@@ -27,6 +27,15 @@ allow-wildcard-paths = true
 # when a milestone first uses them, so each new crate is a reviewed line.
 allow = [
     "otf-http-proto",
+    # D11: reads the hpack-test-case corpus, in tests only; the crate came with
+    # it from ES-Runtime. The rest are what it brings.
+    "serde_json",
+    "serde",
+    "serde_core",
+    "serde_derive",
+    "itoa",
+    "memchr",
+    "zmij",
     # D2: the only I/O dependency.
     "tokio",
     # D6: TLS.

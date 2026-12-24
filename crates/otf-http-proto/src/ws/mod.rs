@@ -225,6 +225,7 @@ impl Decoder {
                     return Ok(None);
                 };
                 at = 10;
+                #[allow(clippy::expect_used, reason = "the slice is eight bytes long")]
                 let n = u64::from_be_bytes(b.try_into().expect("eight bytes"));
                 if n >> 63 != 0 {
                     return Err(protocol("a length with its top bit set"));
@@ -306,6 +307,10 @@ impl Decoder {
                 }
             }
             Opcode::Continuation => {
+                #[allow(
+                    clippy::expect_used,
+                    reason = "a continuation without a message was refused above"
+                )]
                 let mut partial = self.partial.take().expect("checked above");
                 partial.data.extend_from_slice(&data);
                 check_utf8(&mut partial, fin)?;
@@ -345,6 +350,7 @@ fn check_utf8(partial: &mut Partial, fin: bool) -> Result<(), WsError> {
     Ok(())
 }
 
+#[allow(clippy::expect_used, reason = "text is validated as it arrives")]
 fn finish(partial: Partial) -> Event {
     if partial.text {
         Event::Text(String::from_utf8(partial.data).expect("validated as it arrived"))

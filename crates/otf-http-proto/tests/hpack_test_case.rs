@@ -1,5 +1,5 @@
 //! hpack-test-case: header sequences encoded by independent HPACK encoders,
-//! decoded by ours (crates/http/tests/corpus/hpack-test-case, and the whole
+//! decoded by ours (crates/otf-http-proto/tests/corpus/hpack-test-case, and the whole
 //! corpus when scripts/fetch-hpack-test-case.sh has fetched it).
 //!
 //! Each story is one connection: its cases share a decoder, in order, and a
@@ -7,10 +7,12 @@
 
 // The summary line is the point of running this by hand.
 #![allow(clippy::print_stderr)]
+// A panic is the assertion.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::path::Path;
 
-use es_runtime_http::hpack::{Decoder, Encoder};
+use otf_http_proto::hpack::{Decoder, Encoder};
 
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())

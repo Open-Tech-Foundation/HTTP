@@ -1,4 +1,4 @@
-//! llhttp's strict request cases (crates/http/tests/corpus/llhttp), run
+//! llhttp's strict request cases (crates/otf-http-proto/tests/corpus/llhttp), run
 //! through our parser and decoder.
 //!
 //! Each case is an `http` block and the event log llhttp produces for it. What
@@ -7,20 +7,27 @@
 //!
 //! - **llhttp refuses, we accept.** We would be the more lenient parser — the
 //!   side request smuggling exploits. There must be none.
-//! - **llhttp accepts, we refuse.** Deliberate strictness (D217): HTTP/1.1
+//! - **llhttp accepts, we refuse.** Deliberate strictness: HTTP/1.1
 //!   only, a required `Host`, CRLF line endings. Each such case must refuse
 //!   for one of the reasons in [`DELIBERATELY_STRICTER`]; a refusal for any
 //!   other reason is a bug to look at, not a difference to accept.
 
 // The summary line is the point of running this by hand.
 #![allow(clippy::print_stderr)]
+// A panic is the assertion.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
-use es_runtime_http::h1::{
+use otf_http_proto::h1::{
     Body, Chunk, ChunkedDecoder, Limits, Parsed, ParsedResponse, RequestError, ResponseBody,
     parse_request, parse_response,
 };
 
-/// Why we may refuse what llhttp accepts. Every entry is a rule D217 chose.
+/// Why we may refuse what llhttp accepts. Every entry is a rule we chose.
 const DELIBERATELY_STRICTER: &[&str] = &[
     // HTTP/1.1 only: llhttp parses 1.0 and 0.9; we answer 505.
     "HTTP version not supported",
@@ -214,7 +221,7 @@ fn ours(input: &[u8]) -> Result<usize, String> {
             Err(e) => return Err(error_text(&e)),
         };
         at += head.len;
-        if head.upgrade || head.target_form == es_runtime_http::h1::TargetForm::Authority {
+        if head.upgrade || head.target_form == otf_http_proto::h1::TargetForm::Authority {
             // The connection becomes something else; the rest is not HTTP.
             return Ok(messages + 1);
         }
@@ -314,7 +321,7 @@ fn ours_response(input: &[u8], skip_body: bool) -> Result<usize, String> {
     }
 }
 
-/// Why we may refuse a response llhttp accepts. Each is a D217 rule.
+/// Why we may refuse a response llhttp accepts. Each is a rule we chose.
 const RESPONSE_DELIBERATELY_STRICTER: &[&str] = &[
     // HTTP/1.1 only, from servers as from clients.
     "the server answered with an HTTP version other than 1.1",

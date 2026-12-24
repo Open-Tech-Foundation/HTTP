@@ -13,7 +13,7 @@
 //! what fits and says how much, and [`Event::SendCapacity`] says when more
 //! fits.
 //!
-//! The attacks HTTP/2 is known for are bounded here (DECISIONS D217):
+//! The attacks HTTP/2 is known for are bounded here:
 //! - **Rapid Reset** (CVE-2023-44487): what the attack costs is work still
 //!   running for requests already cancelled. Streams the peer resets while the
 //!   application is still on them are counted until it says it is done
@@ -65,7 +65,7 @@ pub enum Role {
 /// What a connection allows its peer.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
-    /// `SETTINGS_MAX_CONCURRENT_STREAMS` (D42: 256).
+    /// `SETTINGS_MAX_CONCURRENT_STREAMS`; 256 by default.
     pub max_concurrent_streams: u32,
     /// `SETTINGS_INITIAL_WINDOW_SIZE`: each stream's receive window.
     pub stream_window: u32,
@@ -591,6 +591,7 @@ impl Connection {
         if !existing {
             return self.open_peer_stream(stream, end_stream, list, decoded.too_large);
         }
+        #[allow(clippy::expect_used, reason = "the stream was looked up above")]
         let s = self.streams.get_mut(&stream).expect("checked");
         if s.recv_closed {
             return Err(H2Error::Stream {
@@ -745,6 +746,7 @@ impl Connection {
             });
         }
         let length = content_length(stream, &fields)?;
+        #[allow(clippy::expect_used, reason = "the stream was looked up above")]
         let s = self.streams.get_mut(&stream).expect("checked");
         // A response with no content may still state the length a GET or a
         // 200 would have had (RFC 9110 §8.6): it frames nothing here.
@@ -861,6 +863,10 @@ impl Connection {
 
     /// The body ended: its length must match a stated `content-length`.
     fn end_body(&mut self, stream: u32) -> Result<(), H2Error> {
+        #[allow(
+            clippy::expect_used,
+            reason = "callers pass a stream they just looked up"
+        )]
         let s = self.streams.get_mut(&stream).expect("an open stream");
         s.recv_closed = true;
         if s.content_length.is_some_and(|n| n != s.data_received) {

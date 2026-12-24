@@ -1,5 +1,5 @@
-//! HTTP/1.1 parser, decoder and encoder: the rules D217 writes down, one test
-//! per rule, plus incremental feeding (a byte at a time must agree with all at
+//! HTTP/1.1 parser, decoder and encoder: one test per rule of the
+//! strict grammar, plus incremental feeding (a byte at a time must agree with all at
 //! once) and the pipelining boundaries.
 
 use super::*;

@@ -1,7 +1,7 @@
 //! HTTP/1.1 (RFC 9112), sans-I/O, for both roles: the server parses request
 //! heads and encodes responses, the client encodes requests and parses
 //! responses, and both decode chunked bodies with the same decoder. HTTP/1.1
-//! only (DECISIONS D217).
+//! only.
 
 mod chunked;
 mod encode;

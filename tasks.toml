@@ -38,7 +38,24 @@ run = "rustup toolchain install 1.98.1 --profile minimal && cargo +1.98.1 check 
 [tasks.deny]
 run = "cargo deny check"
 
+# Fetches the whole hpack-test-case corpus (about 70 MB, ignored by git) at the
+# vendored revision.
+[tasks."corpus:hpack"]
+run = "./scripts/fetch-hpack-test-case.sh"
+
+# Every story of every encoder in that corpus, and its raw headers through our
+# encoder and back. `tsr test` runs the vendored subset.
+[tasks."test:hpack"]
+deps = ["corpus:hpack"]
+run = "cargo test -p otf-http-proto --test hpack_test_case -- --nocapture"
+
+# Fails if HPACK's tables or the RFC 7541 vectors are not what the RFC's text
+# gives. Downloads the RFC.
+[tasks."hpack:check"]
+run = "./scripts/check-hpack-tables.sh"
+
 # What a pull request must pass, needing nothing beyond a Rust toolchain.
-# `msrv`, `deny` and `fuzz` need extra tools and run as their own CI jobs.
+# `msrv`, `deny`, `test:hpack`, `hpack:check` and `fuzz` need extra tools or a
+# download and run as their own CI jobs.
 [tasks.ci]
 deps = ["fmt", "clippy", "test", "doc"]
