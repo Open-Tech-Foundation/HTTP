@@ -362,14 +362,22 @@ pub fn dns_response(rng: &mut Rng) -> Vec<u8> {
     let mut out = vec![rng.below(256) as u8, rng.below(256) as u8];
     // A response, sometimes truncated or carrying a failure.
     out.push(0x80 | if rng.one_in(12) { 2 } else { 0 });
-    out.push(if rng.one_in(12) { rng.below(16) as u8 } else { 0x80 });
+    out.push(if rng.one_in(12) {
+        rng.below(16) as u8
+    } else {
+        0x80
+    });
     out.extend([0, 1, 0, answers as u8, 0, 0, 0, 0]);
     dns_labels(rng, &mut out);
     out.push(0);
     out.extend(asked.to_be_bytes());
     out.extend([0, 1]);
     for _ in 0..answers {
-        let kind = if rng.one_in(4) { TYPES[rng.below(TYPES.len())] } else { asked };
+        let kind = if rng.one_in(4) {
+            TYPES[rng.below(TYPES.len())]
+        } else {
+            asked
+        };
         dns_name(rng, &mut out);
         out.extend(kind.to_be_bytes());
         out.extend([0, 1, 0, 0, 0, 60]);
@@ -436,4 +444,41 @@ fn dns_string(rng: &mut Rng, out: &mut Vec<u8>) {
     let text = rng.bytes(20);
     out.push(text.len() as u8);
     out.extend(text);
+}
+
+/// The coding, the size of the reads, and a body: text, noise, a run of one
+/// byte or a mix, coded whole.
+pub fn coded_body(rng: &mut Rng) -> Vec<u8> {
+    let mut plain = Vec::new();
+    for _ in 0..rng.below(6) {
+        match rng.below(4) {
+            0 => plain.extend((0..rng.below(300)).map(|_| rng.below(256) as u8)),
+            1 => {
+                let byte = rng.below(256) as u8;
+                // Past the target's limit now and then.
+                let len = [100, 1000, 100_000][rng.below(3)];
+                plain.resize(plain.len() + rng.below(len), byte);
+            }
+            _ => {
+                for _ in 0..rng.below(80) {
+                    let word = ["the ", "quick ", "<div>", "\n", "fox", "{\"a\":", "0123"];
+                    plain.extend_from_slice(word[rng.below(word.len())].as_bytes());
+                }
+            }
+        }
+    }
+    let coding = rng.below(4);
+    let level = otf_compress::Level::new([1, 6, 9][rng.below(3)]).unwrap();
+    let body = match coding {
+        0 => otf_compress::gzip::compress(&plain, level),
+        1 => otf_compress::zlib::compress(&plain, level),
+        2 => {
+            let quality = otf_compress::brotli::Quality::new([1, 5][rng.below(2)]).unwrap();
+            otf_compress::brotli::compress(&plain, quality)
+        }
+        _ => otf_compress::zstd::compress(&plain, otf_compress::zstd::Level::default()),
+    };
+    let mut out = vec![coding as u8, rng.below(256) as u8];
+    out.extend(body.unwrap());
+    out
 }

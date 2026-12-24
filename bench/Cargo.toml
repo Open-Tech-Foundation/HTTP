@@ -1,0 +1,23 @@
+# Our client against ES-Runtime's: run as `tsr bench:client`. Never published,
+# and not part of the workspace: it needs ../ES-Runtime, whose client brings the
+# whole runtime with it.
+[package]
+name = "otf-http-bench"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+bytes = "1"
+es-runtime-default-providers = { path = "../../ES-Runtime/crates/default-providers" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+otf-http-client = { path = "../crates/otf-http-client" }
+otf-http-net = { path = "../crates/otf-http-net" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# ES-Runtime's request takes one.
+url = "2"
+
+[profile.release]
+debug = false

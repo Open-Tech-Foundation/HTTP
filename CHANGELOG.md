@@ -23,6 +23,14 @@ All notable changes to this project are recorded here. The format follows
   connect check run on every resolved address. What differs from ES-Runtime's code
   is in D14 to D16 of `docs/DECISIONS.md`; the main one is that Happy Eyeballs now
   staggers every address, 250 ms apart, not only the two families.
+- `otf-http-client`, moved from ES-Runtime with its history: connection pools,
+  HTTP/1.1 and HTTP/2 requests, redirects, decompression and WebSocket. The caller's
+  redirect check decides each redirect and resolves its `Location`; `gzip`,
+  `deflate`, `br` and now `zstd` bodies are decoded with a limit on output. What
+  differs from ES-Runtime's code is in D17 and D18 of `docs/DECISIONS.md`.
+- An example that fetches a page, and `tsr bench:client`, which compares the client
+  with ES-Runtime's.
+- A fuzz target for decoding response bodies.
 - A test that no crate builds a tokio runtime, reads the environment or opens a
   certificate store.
 - CI runs on Windows and macOS as well as Linux.

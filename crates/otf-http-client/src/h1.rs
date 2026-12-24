@@ -1,26 +1,38 @@
-//! HTTP/1.1 for the client (DECISIONS D217), spoken with `es-runtime-http`'s
-//! client codec: one request on one connection, its response read back, and
-//! the connection returned to the pool ([`super::select`]) when it can carry
+//! HTTP/1.1: one request on one connection, its response read back, and the
+//! connection returned to the pool ([`crate::select`]) when it can carry
 //! another.
 //!
 //! A pooled connection is reused only when the previous response ended exactly
 //! where its framing said, and is checked still open before it is handed out
 //! again.
+//!
+//! A streamed upload is written by a task of its own while the response is
+//! read. Dropping the request, or its response's body, ends both.
 
-use crate::client::types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
+// Moved code (D11): each index is below a length checked beside it.
+#![allow(clippy::indexing_slicing)]
+
+use std::collections::VecDeque;
+use std::pin::pin;
+use std::task::Poll;
+
 use bytes::Bytes;
-use es_runtime_common::ErrorCode;
-use es_runtime_http::fields::Field;
-use es_runtime_http::h1::{
-    Chunk, ChunkedDecoder, Framing, Limits, ParsedResponse, ResponseBody, encode_last_chunk,
-    encode_request_head, parse_response,
+use futures_util::{FutureExt, StreamExt};
+use otf_http_proto::fields::Field;
+use otf_http_proto::h1::{
+    CHUNK_END, Chunk, ChunkedDecoder, Framing, Limits, ParsedResponse, ResponseBody, chunk_header,
+    encode_last_chunk, encode_request_head, parse_response,
 };
-use es_runtime_providers::ProviderError;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
-use super::select::{BoxError, Exchange, Frame, Origin, Pool, Response, ResponseStream};
-use crate::client::{Body, Conn};
+use crate::client::{Body, BodyStream};
+use crate::conn::Conn;
+use crate::error::BoxError;
+use crate::select::{Answer, Exchange, Failure, Frame, Pool, ResponseStream};
+use crate::target::Origin;
+use crate::{Error, ErrorKind, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 
 /// How many body frames may wait between the connection and the reader.
 const BODY_CHANNEL: usize = 4;
@@ -31,29 +43,18 @@ const MAX_FRAME: usize = 64 * 1024;
 /// A buffered request body at most this large is written with its head.
 const COALESCE_BODY: usize = 64 * 1024;
 
-/// Why an exchange failed, and whether it may be tried again on a fresh
-/// connection.
-pub(super) struct Failure {
-    pub(super) error: ProviderError,
-    /// Nothing of a response arrived: the request may not have been seen.
-    pub(super) before_response: bool,
-}
+/// The most framed body bytes gathered before they are written.
+const GATHER: usize = 64 * 1024;
 
 fn io_failure(e: &std::io::Error, before_response: bool) -> Failure {
     Failure {
-        error: ProviderError::Coded {
-            code: ErrorCode::from_io_kind(e.kind()),
-            message: format!("request failed: {e}"),
-        },
-        before_response,
+        error: Error::broken(e),
+        retry: before_response,
     }
 }
 
-fn closed_early() -> ProviderError {
-    ProviderError::Coded {
-        code: ErrorCode::ConnectionReset,
-        message: "the connection closed before the response completed".to_string(),
-    }
+fn closed_early() -> Error {
+    Error::closed("the connection closed before the response completed")
 }
 
 /// The framing a request body goes out with. A method whose request usually
@@ -69,13 +70,13 @@ fn request_framing(method: &Method, body: &Body) -> Framing {
     }
 }
 
-pub(super) async fn exchange_h1(
+pub(crate) async fn exchange_h1(
     pool: &Pool,
     origin: &Origin,
     mut conn: Conn,
     exchange: &Exchange<'_>,
     body: Body,
-) -> Result<Response, Failure> {
+) -> Result<Answer, Failure> {
     let framing = request_framing(exchange.method, &body);
     let mut head = Vec::with_capacity(512);
     let fields = exchange
@@ -91,58 +92,56 @@ pub(super) async fn exchange_h1(
         framing,
     )
     .map_err(|e| Failure {
-        error: ProviderError::Other(format!("request: {e}")),
-        before_response: false,
+        error: Error::new(ErrorKind::Request, format!("the request: {e}")),
+        retry: false,
     })?;
 
     // The request out. A streamed body is written by its own task while the
     // response is read: a server may answer before it has read the upload,
     // and waiting for the whole body first would deadlock against it.
-    match body {
-        Body::Empty => conn
-            .write_all(&head)
-            .await
-            .map_err(|e| io_failure(&e, true))?,
-        Body::Bytes(bytes) if bytes.len() <= COALESCE_BODY => {
-            head.extend_from_slice(&bytes);
-            conn.write_all(&head)
-                .await
-                .map_err(|e| io_failure(&e, true))?;
-        }
-        Body::Bytes(bytes) => {
-            conn.write_all(&head)
-                .await
-                .map_err(|e| io_failure(&e, true))?;
-            conn.write_all(&bytes)
-                .await
-                .map_err(|e| io_failure(&e, true))?;
-        }
+    let tls = conn.tls();
+    let io = match body {
         Body::Stream(stream) => {
             // The head goes out with the first chunks, from the writer.
-            let tls = conn.tls();
             let (rd, wr) = tokio::io::split(conn);
-            let writer = tokio::spawn(write_chunked(wr, stream, head));
-            return read_response(
-                pool,
-                origin,
-                Halves::Split(rd),
-                exchange.method,
-                Some(writer),
-                tls,
+            Io::Uploading(
+                rd,
+                Upload {
+                    task: tokio::spawn(write_chunked(wr, stream, head)),
+                    out: None,
+                },
             )
-            .await;
         }
-    }
-    let tls = conn.tls();
-    read_response(
-        pool,
-        origin,
-        Halves::Whole(conn),
-        exchange.method,
-        None,
-        tls,
-    )
-    .await
+        body => {
+            let mut rest = None;
+            if let Body::Bytes(bytes) = body {
+                if bytes.len() <= COALESCE_BODY {
+                    head.extend_from_slice(&bytes);
+                } else {
+                    rest = Some(bytes);
+                }
+            }
+            let sent = async {
+                conn.write_all(&head).await?;
+                if let Some(rest) = rest {
+                    conn.write_all(&rest).await?;
+                }
+                conn.flush().await
+            };
+            sent.await.map_err(|e| io_failure(&e, true))?;
+            Io::Whole(conn)
+        }
+    };
+    read_response(pool, origin, io, exchange.method, tls).await
+}
+
+/// Why a streamed upload stopped.
+enum UploadError {
+    /// The connection failed, which may be the server's way to say it has read
+    /// enough: its answer decides what happens next.
+    Io,
+    /// The caller's stream failed.
+    Body(Error),
 }
 
 /// Writes a streamed request body, chunked. Ends the body cleanly when the
@@ -151,34 +150,155 @@ pub(super) async fn exchange_h1(
 /// Hands the write half back once the body is out, so the connection can be
 /// reunited and pooled.
 async fn write_chunked(
-    mut wr: tokio::io::WriteHalf<Conn>,
-    mut stream: es_runtime_providers::ByteStream,
+    mut wr: WriteHalf<Conn>,
+    mut stream: BodyStream,
     head: Vec<u8>,
-) -> std::io::Result<tokio::io::WriteHalf<Conn>> {
-    let Ok(mut end) = crate::h1_conn::write_chunks(&mut wr, &mut stream, head).await? else {
-        return Err(std::io::Error::other("the request body stream failed"));
-    };
+) -> Result<WriteHalf<Conn>, UploadError> {
+    let written = write_chunks(&mut wr, &mut stream, head).await;
+    let mut end = written
+        .map_err(|_| UploadError::Io)?
+        .map_err(|e| UploadError::Body(Error::upload(e)))?;
     let _ = encode_last_chunk(&mut end, std::iter::empty());
-    wr.write_all(&end).await?;
-    wr.flush().await?;
+    wr.write_all(&end).await.map_err(|_| UploadError::Io)?;
+    wr.flush().await.map_err(|_| UploadError::Io)?;
     Ok(wr)
 }
 
-/// The task writing a streamed request body.
-type Writer = tokio::task::JoinHandle<std::io::Result<tokio::io::WriteHalf<Conn>>>;
-
-/// The connection, whole (and so poolable) or split for a streamed upload.
-enum Halves {
-    Whole(Conn),
-    Split(tokio::io::ReadHalf<Conn>),
+/// Writes `stream` as chunks after `pending` (a head, or nothing), gathering
+/// every chunk already available into one write and writing whenever the
+/// stream would have to wait: one syscall for a body produced at once, and no
+/// delay for one produced slowly. Returns what is still unwritten when the
+/// stream ends, for the caller to finish with the last chunk; the inner error
+/// is the stream's.
+async fn write_chunks<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    stream: &mut BodyStream,
+    mut pending: Vec<u8>,
+) -> std::io::Result<Result<Vec<u8>, BoxError>> {
+    loop {
+        let item = match stream.next().now_or_never() {
+            Some(item) => item,
+            None => {
+                if !pending.is_empty() {
+                    wr.write_all(&pending).await?;
+                    wr.flush().await?;
+                    pending.clear();
+                }
+                stream.next().await
+            }
+        };
+        match item {
+            None => return Ok(Ok(pending)),
+            Some(Err(e)) => return Ok(Err(e)),
+            Some(Ok(chunk)) if chunk.is_empty() => {}
+            Some(Ok(chunk)) => {
+                pending.extend_from_slice(chunk_header(chunk.len()).as_bytes());
+                pending.extend_from_slice(&chunk);
+                pending.extend_from_slice(CHUNK_END);
+                if pending.len() >= GATHER {
+                    wr.write_all(&pending).await?;
+                    pending.clear();
+                }
+            }
+        }
+    }
 }
 
-impl Halves {
-    async fn read_more(&mut self, buf: &mut Vec<u8>) -> std::io::Result<usize> {
-        buf.reserve(16 * 1024);
+/// The task writing a streamed request body, ended with this.
+struct Upload {
+    task: JoinHandle<Result<WriteHalf<Conn>, UploadError>>,
+    /// What the task returned, once it has ended: the write half if the body
+    /// went out whole.
+    out: Option<Option<WriteHalf<Conn>>>,
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Upload {
+    /// Ready once the task has ended, with an error only when the caller's
+    /// stream failed: the response is then not worth waiting for.
+    fn poll_ended(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Error>> {
+        if self.out.is_some() {
+            return Poll::Ready(Ok(()));
+        }
+        let (out, result) = match std::task::ready!(self.task.poll_unpin(cx)) {
+            Ok(Ok(wr)) => (Some(wr), Ok(())),
+            Ok(Err(UploadError::Body(e))) => (None, Err(e)),
+            Ok(Err(UploadError::Io)) | Err(_) => (None, Ok(())),
+        };
+        self.out = Some(out);
+        Poll::Ready(result)
+    }
+}
+
+/// The connection, whole (and so poolable) or split for a streamed upload.
+enum Io {
+    Whole(Conn),
+    Uploading(ReadHalf<Conn>, Upload),
+}
+
+/// Why no more was read.
+enum Stopped {
+    Io(std::io::Error),
+    /// The caller's upload failed.
+    Upload(Error),
+}
+
+impl Stopped {
+    fn error(self) -> Error {
         match self {
-            Halves::Whole(c) => c.read_buf(buf).await,
-            Halves::Split(r) => r.read_buf(buf).await,
+            Stopped::Io(e) => Error::broken(&e),
+            Stopped::Upload(e) => e,
+        }
+    }
+}
+
+impl Io {
+    async fn read_more(&mut self, buf: &mut Vec<u8>) -> Result<usize, Stopped> {
+        buf.reserve(16 * 1024);
+        let (rd, upload) = match self {
+            Io::Whole(c) => return c.read_buf(buf).await.map_err(Stopped::Io),
+            Io::Uploading(rd, upload) => (rd, upload),
+        };
+        let mut read = pin!(rd.read_buf(buf));
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(n) = read.as_mut().poll(cx) {
+                return Poll::Ready(n.map_err(Stopped::Io));
+            }
+            match upload.poll_ended(cx) {
+                Poll::Ready(Err(e)) => Poll::Ready(Err(Stopped::Upload(e))),
+                _ => Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    /// The connection in one piece again, if its upload has already ended.
+    async fn reunited_by_now(self) -> Self {
+        match self {
+            Io::Uploading(rd, upload) if upload.out.is_some() || upload.task.is_finished() => {
+                Io::Uploading(rd, upload).reunited().await
+            }
+            other => other,
+        }
+    }
+
+    /// The connection in one piece again once its upload has ended, if the
+    /// body went out whole.
+    async fn reunited(self) -> Self {
+        match self {
+            Io::Uploading(rd, mut upload) => {
+                let _ = std::future::poll_fn(|cx| upload.poll_ended(cx)).await;
+                match upload.out.as_mut().and_then(Option::take) {
+                    Some(wr) => Io::Whole(rd.unsplit(wr)),
+                    None => Io::Uploading(rd, upload),
+                }
+            }
+            whole => whole,
         }
     }
 }
@@ -186,15 +306,18 @@ impl Halves {
 async fn read_response(
     pool: &Pool,
     origin: &Origin,
-    mut io: Halves,
+    mut io: Io,
     method: &Method,
-    writer: Option<Writer>,
-    tls: Option<std::sync::Arc<es_runtime_providers::TlsFacts>>,
-) -> Result<Response, Failure> {
-    let limits = Limits::default();
+    tls: Option<std::sync::Arc<otf_http_net::TlsFacts>>,
+) -> Result<Answer, Failure> {
+    let limits = pool.limits.h1;
     let to_head = *method == Method::HEAD;
     let mut buf = Vec::new();
     let mut fields: Vec<Field> = Vec::new();
+    let protocol = |message: String| Failure {
+        error: Error::new(ErrorKind::Protocol, message),
+        retry: false,
+    };
     let head = loop {
         match parse_response(&buf, &limits, &mut fields, to_head) {
             Ok(ParsedResponse::Complete(head)) if head.is_interim() => {
@@ -204,35 +327,28 @@ async fn read_response(
             }
             Ok(ParsedResponse::Complete(head)) => break head,
             Ok(ParsedResponse::Partial) => {}
-            Err(e) => {
-                return Err(Failure {
-                    error: ProviderError::Coded {
-                        code: ErrorCode::Protocol,
-                        message: format!("request failed: {e}"),
-                    },
-                    before_response: false,
-                });
-            }
+            Err(e) => return Err(head_failure(e)),
         }
         match io.read_more(&mut buf).await {
             Ok(0) => {
                 return Err(Failure {
                     error: closed_early(),
-                    before_response: buf.is_empty(),
+                    retry: buf.is_empty(),
                 });
             }
             Ok(_) => {}
-            Err(e) => return Err(io_failure(&e, buf.is_empty())),
+            Err(Stopped::Io(e)) => return Err(io_failure(&e, buf.is_empty())),
+            Err(Stopped::Upload(error)) => {
+                return Err(Failure {
+                    error,
+                    retry: false,
+                });
+            }
         }
     };
 
-    let status = StatusCode::from_u16(head.status).map_err(|_| Failure {
-        error: ProviderError::Coded {
-            code: ErrorCode::Protocol,
-            message: "request failed: invalid status code".to_string(),
-        },
-        before_response: false,
-    })?;
+    let status = StatusCode::from_u16(head.status)
+        .map_err(|_| protocol("the response's status is not one".to_string()))?;
     let mut headers = HeaderMap::with_capacity(fields.len());
     for f in &fields {
         let (Ok(name), Ok(value)) = (
@@ -244,70 +360,72 @@ async fn read_response(
         headers.append(name, value);
     }
     buf.drain(..head.len);
-    let mut response = Response {
+    let mut answer = Answer {
         status,
         version: Version::Http11,
         headers,
-        body: empty_body(),
+        body: Box::pin(futures_util::stream::empty()),
         tls,
     };
 
     // A switch of protocols is not something this client follows: the
     // connection goes with the response and is not pooled.
     let poolable = head.keep_alive && head.status != 101;
-    // An upload the server read to its end before answering — the usual
-    // order — has finished writing by now: take the halves back, so the
-    // response can go the direct way below.
-    let (mut io, writer) = match (io, writer) {
-        (Halves::Split(rd), Some(writer)) if writer.is_finished() => match writer.await {
-            Ok(Ok(wr)) => (Halves::Whole(rd.unsplit(wr)), None),
-            // The upload failed: the connection is not reused.
-            _ => (Halves::Split(rd), None),
-        },
-        other => other,
-    };
-    let reunited = matches!(io, Halves::Whole(_));
-    // The whole body already read with the head — the usual case for a small
-    // response — is handed over as it is: no task, no channel, and the
+    // An upload the server read to its end before answering, the usual order,
+    // has finished writing by now: take the halves back, so the response can
+    // go the direct way below.
+    let mut io = io.reunited_by_now().await;
+    // The whole body already read with the head, the usual case for a small
+    // response, is handed over as it is: no task, no channel, and the
     // connection back in the pool before the caller reads a byte.
-    if writer.is_none()
-        && let Some((frames, rest)) = buffered_body(&buf, head.body)
+    if matches!(io, Io::Whole(_))
+        && let Some((frames, used)) = buffered_body(&buf, head.body, limits)
     {
         if poolable
-            && reunited
-            && rest == buf.len()
-            && let Halves::Whole(conn) = io
+            && used == buf.len()
+            && let Io::Whole(conn) = io
         {
             pool.put_h1(origin.clone(), conn);
         }
-        response.body = Box::pin(futures_util::stream::iter(frames.into_iter().map(Ok)));
-        return Ok(response);
+        answer.body = Box::pin(futures_util::stream::iter(frames.into_iter().map(Ok)));
+        return Ok(answer);
     }
     let (tx, rx) = mpsc::channel(BODY_CHANNEL);
     let pool = pool.clone();
     let origin = origin.clone();
     tokio::spawn(async move {
-        let reusable = read_body(&mut io, buf, head.body, &tx).await;
-        // The upload's write half, back once the body went out whole.
-        let write_half = match writer {
-            Some(writer) => match writer.await {
-                Ok(Ok(wr)) => Some(wr),
-                _ => return,
-            },
-            None => None,
-        };
-        if !(reusable && poolable) {
-            return;
+        match read_body(&mut io, buf, head.body, limits, &tx).await {
+            // Dropping the connection, and with it any upload.
+            Ok(Ended::ReaderGone) => {}
+            Ok(Ended::Complete { reusable }) => {
+                // The server may answer before it has read the whole upload,
+                // which then goes on.
+                if let Io::Whole(conn) = io.reunited().await
+                    && reusable
+                    && poolable
+                {
+                    pool.put_h1(origin, conn);
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Err(e)).await;
+            }
         }
-        let conn = match (io, write_half) {
-            (Halves::Whole(conn), None) => conn,
-            (Halves::Split(rd), Some(wr)) => rd.unsplit(wr),
-            _ => return,
-        };
-        pool.put_h1(origin, conn);
     });
-    response.body = Box::pin(tokio_stream_from(rx));
-    Ok(response)
+    answer.body = body_from(rx);
+    Ok(answer)
+}
+
+fn head_failure(e: otf_http_proto::h1::ResponseError) -> Failure {
+    use otf_http_proto::h1::ResponseError::{HeadTooLarge, TooManyFields};
+    let kind = match e {
+        HeadTooLarge | TooManyFields => ErrorKind::Limit,
+        _ => ErrorKind::Protocol,
+    };
+    Failure {
+        error: Error::new(kind, e.to_string()),
+        retry: false,
+    }
 }
 
 /// The body's frames, when all of it is already in `buf`, and how many bytes
@@ -316,8 +434,9 @@ async fn read_response(
 fn buffered_body(
     buf: &[u8],
     framing: ResponseBody,
-) -> Option<(std::collections::VecDeque<Frame>, usize)> {
-    let mut frames = std::collections::VecDeque::new();
+    limits: Limits,
+) -> Option<(VecDeque<Frame>, usize)> {
+    let mut frames = VecDeque::new();
     match framing {
         ResponseBody::Empty => Some((frames, 0)),
         ResponseBody::Length(n) => {
@@ -326,7 +445,7 @@ fn buffered_body(
             Some((frames, n))
         }
         ResponseBody::Chunked => {
-            let mut decoder = ChunkedDecoder::new(Limits::default());
+            let mut decoder = ChunkedDecoder::new(limits);
             let mut data = Vec::new();
             let mut at = 0;
             loop {
@@ -346,12 +465,7 @@ fn buffered_body(
             if !data.is_empty() {
                 frames.push_back(Frame::Data(Bytes::from(data)));
             }
-            let mut trailers = HeaderMap::new();
-            for (n, v) in decoder.trailers() {
-                if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(n), HeaderValue::from_bytes(v)) {
-                    trailers.append(n, v);
-                }
-            }
+            let trailers = trailers(&decoder);
             if !trailers.is_empty() {
                 frames.push_back(Frame::Trailers(trailers));
             }
@@ -361,48 +475,88 @@ fn buffered_body(
     }
 }
 
-/// Reads the body after the head, handing frames to `tx`. Returns whether it
-/// ended exactly where its framing said, with nothing read past it — the
-/// condition for the connection to be reused.
+/// The trailer section of a chunked body that has ended.
+fn trailers(decoder: &ChunkedDecoder) -> HeaderMap {
+    let mut trailers = HeaderMap::new();
+    for (n, v) in decoder.trailers() {
+        if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(n), HeaderValue::from_bytes(v)) {
+            trailers.append(n, v);
+        }
+    }
+    trailers
+}
+
+/// How reading a body ended without an error.
+enum Ended {
+    /// The response is complete. `reusable` when it ended exactly where its
+    /// framing said, with nothing read past it.
+    Complete { reusable: bool },
+    /// The caller dropped the body.
+    ReaderGone,
+}
+
+/// [`Io::read_more`], given up when nobody is left to read the body.
+async fn read_for(
+    io: &mut Io,
+    buf: &mut Vec<u8>,
+    tx: &mpsc::Sender<FrameResult>,
+) -> Result<Option<usize>, Error> {
+    let mut gone = pin!(tx.closed());
+    let mut read = pin!(io.read_more(buf));
+    std::future::poll_fn(|cx| {
+        if gone.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Ok(None));
+        }
+        read.as_mut()
+            .poll(cx)
+            .map(|n| n.map(Some).map_err(Stopped::error))
+    })
+    .await
+}
+
+/// Reads the body after the head, handing frames to `tx`.
 async fn read_body(
-    io: &mut Halves,
+    io: &mut Io,
     mut buf: Vec<u8>,
     framing: ResponseBody,
+    limits: Limits,
     tx: &mpsc::Sender<FrameResult>,
-) -> bool {
-    let fail = |e: BoxError| async move {
-        let _ = tx.send(Err(e)).await;
-        false
-    };
+) -> Result<Ended, Error> {
     match framing {
-        ResponseBody::Empty => buf.is_empty(),
-        ResponseBody::Length(mut remaining) => {
-            loop {
-                if !buf.is_empty() {
-                    let n = remaining.min(buf.len() as u64).min(MAX_FRAME as u64) as usize;
-                    let data = Bytes::copy_from_slice(&buf[..n]);
-                    buf.drain(..n);
-                    remaining -= n as u64;
-                    if tx.send(Ok(Frame::Data(data))).await.is_err() {
-                        return false; // the reader went away
-                    }
-                }
-                if remaining == 0 {
-                    return buf.is_empty();
-                }
-                match io.read_more(&mut buf).await {
-                    Ok(0) => return fail(Box::new(closed_early())).await,
-                    Ok(_) => {}
-                    Err(e) => return fail(Box::new(e)).await,
+        ResponseBody::Empty => Ok(Ended::Complete {
+            reusable: buf.is_empty(),
+        }),
+        ResponseBody::Length(mut remaining) => loop {
+            if !buf.is_empty() {
+                let n = remaining.min(buf.len() as u64).min(MAX_FRAME as u64) as usize;
+                let data = Bytes::copy_from_slice(&buf[..n]);
+                buf.drain(..n);
+                remaining -= n as u64;
+                if tx.send(Ok(Frame::Data(data))).await.is_err() {
+                    return Ok(Ended::ReaderGone);
                 }
             }
-        }
+            if remaining == 0 {
+                return Ok(Ended::Complete {
+                    reusable: buf.is_empty(),
+                });
+            }
+            if !buf.is_empty() {
+                continue;
+            }
+            match read_for(io, &mut buf, tx).await? {
+                None => return Ok(Ended::ReaderGone),
+                Some(0) => return Err(closed_early()),
+                Some(_) => {}
+            }
+        },
         ResponseBody::Chunked => {
-            let mut decoder = ChunkedDecoder::new(Limits::default());
+            let mut decoder = ChunkedDecoder::new(limits);
             loop {
                 let mut out = Vec::new();
                 let mut at = 0;
                 let mut ended = false;
+                let mut starved = false;
                 while out.len() < MAX_FRAME {
                     match decoder.decode(&buf[at..]) {
                         Ok((used, Chunk::Data(d))) => {
@@ -416,34 +570,33 @@ async fn read_body(
                         }
                         Ok((used, Chunk::NeedMore)) => {
                             at += used;
+                            starved = true;
                             break;
                         }
-                        Err(e) => return fail(Box::new(e)).await,
+                        Err(e) => return Err(Error::new(ErrorKind::Protocol, e.to_string())),
                     }
                 }
                 buf.drain(..at);
                 if !out.is_empty() && tx.send(Ok(Frame::Data(Bytes::from(out)))).await.is_err() {
-                    return false;
+                    return Ok(Ended::ReaderGone);
                 }
                 if ended {
-                    let mut trailers = HeaderMap::new();
-                    for (n, v) in decoder.trailers() {
-                        if let (Ok(n), Ok(v)) =
-                            (HeaderName::from_bytes(n), HeaderValue::from_bytes(v))
-                        {
-                            trailers.append(n, v);
-                        }
-                    }
+                    let trailers = trailers(&decoder);
                     if !trailers.is_empty() && tx.send(Ok(Frame::Trailers(trailers))).await.is_err()
                     {
-                        return false;
+                        return Ok(Ended::ReaderGone);
                     }
-                    return buf.is_empty();
+                    return Ok(Ended::Complete {
+                        reusable: buf.is_empty(),
+                    });
                 }
-                match io.read_more(&mut buf).await {
-                    Ok(0) => return fail(Box::new(closed_early())).await,
-                    Ok(_) => {}
-                    Err(e) => return fail(Box::new(e)).await,
+                if !starved {
+                    continue;
+                }
+                match read_for(io, &mut buf, tx).await? {
+                    None => return Ok(Ended::ReaderGone),
+                    Some(0) => return Err(closed_early()),
+                    Some(_) => {}
                 }
             }
         }
@@ -451,30 +604,25 @@ async fn read_body(
             if !buf.is_empty() {
                 let data = Bytes::from(std::mem::take(&mut buf));
                 if tx.send(Ok(Frame::Data(data))).await.is_err() {
-                    return false;
+                    return Ok(Ended::ReaderGone);
                 }
             }
-            match io.read_more(&mut buf).await {
-                Ok(0) => return false, // the end, and never reusable
-                Ok(_) => {}
-                Err(e) => return fail(Box::new(e)).await,
+            match read_for(io, &mut buf, tx).await? {
+                None => return Ok(Ended::ReaderGone),
+                // The end, and never reusable.
+                Some(0) => return Ok(Ended::Complete { reusable: false }),
+                Some(_) => {}
             }
         },
     }
 }
 
 /// A body fed by the task reading the connection.
-fn tokio_stream_from(
-    mut rx: mpsc::Receiver<FrameResult>,
-) -> impl futures_core::Stream<Item = FrameResult> + Send {
-    futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+fn body_from(mut rx: mpsc::Receiver<FrameResult>) -> ResponseStream {
+    Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)))
 }
 
-type FrameResult = Result<Frame, BoxError>;
-
-fn empty_body() -> ResponseStream {
-    Box::pin(futures_util::stream::empty())
-}
+type FrameResult = Result<Frame, Error>;
 
 #[cfg(test)]
 mod tests {
@@ -482,14 +630,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use crate::client::types::{Method, StatusCode};
+    use bytes::Bytes;
     use futures_util::StreamExt;
+    use otf_http_net::{Connector, Resolver, TlsProfile, TrustStore};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
-    use url::Url;
 
-    use crate::TrustStore;
-    use crate::client::{Body, HttpClient, Outbound};
+    use crate::{Body, Client, ErrorKind, Method, Request, StatusCode, Target};
 
     /// A server that hands each accepted connection, and its number, to `serve`.
     async fn scripted<F, Fut>(serve: F) -> (u16, Arc<AtomicUsize>)
@@ -497,9 +644,7 @@ mod tests {
         F: Fn(TcpStream, usize) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
+        let listener = crate::test_proxy::listen().await;
         let port = listener.local_addr().unwrap().port();
         let count = Arc::new(AtomicUsize::new(0));
         let seen = count.clone();
@@ -526,14 +671,26 @@ mod tests {
         Some(head)
     }
 
-    fn get(port: u16, path: &str) -> Outbound {
-        Outbound::get(Url::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap())
+    fn new_client() -> Client {
+        let tls = TrustStore::bundled()
+            .client_config(TlsProfile::Default, &[])
+            .unwrap();
+        Client::new(Connector::new(Resolver::System), tls)
     }
 
-    async fn text(client: &HttpClient, request: Outbound) -> Result<(StatusCode, String), String> {
+    fn get(port: u16, path: &str) -> Request {
+        let target = Target::new("http", "127.0.0.1", Some(port), path).unwrap();
+        Request::new(Method::GET, target)
+    }
+
+    async fn text(client: &Client, request: Request) -> Result<(StatusCode, String), String> {
         let response = client.send(request).await.map_err(|e| e.to_string())?;
         let status = response.status;
-        let body = response.bytes(1 << 20).await.map_err(|e| e.to_string())?;
+        let body = response
+            .body
+            .bytes(1 << 20)
+            .await
+            .map_err(|e| e.to_string())?;
         Ok((status, String::from_utf8_lossy(&body).into_owned()))
     }
 
@@ -547,7 +704,7 @@ mod tests {
             }
         })
         .await;
-        let client = HttpClient::new(&TrustStore::bundled());
+        let client = new_client();
         for _ in 0..3 {
             assert_eq!(text(&client, get(port, "/")).await.unwrap().1, "ok");
         }
@@ -575,7 +732,7 @@ mod tests {
                 .unwrap();
         })
         .await;
-        let client = HttpClient::new(&TrustStore::bundled());
+        let client = new_client();
         assert_eq!(text(&client, get(port, "/")).await.unwrap().1, "first");
         assert_eq!(text(&client, get(port, "/")).await.unwrap().1, "retry");
         assert_eq!(connections.load(Ordering::SeqCst), 2);
@@ -592,7 +749,7 @@ mod tests {
             }
         })
         .await;
-        let client = HttpClient::new(&TrustStore::bundled());
+        let client = new_client();
         assert_eq!(text(&client, get(port, "/")).await.unwrap().1, "ok");
         let mut post = get(port, "/");
         post.method = Method::POST;
@@ -630,12 +787,12 @@ mod tests {
             }
         })
         .await;
-        let client = HttpClient::new(&TrustStore::bundled());
+        let client = new_client();
         for _ in 0..3 {
             let mut post = get(port, "/");
             post.method = Method::POST;
             post.body = Body::Stream(
-                futures_util::stream::iter([Ok(b"abc".to_vec()), Ok(b"def".to_vec())]).boxed(),
+                futures_util::stream::iter(["abc", "def"].map(|c| Ok(Bytes::from(c)))).boxed(),
             );
             assert_eq!(text(&client, post).await.unwrap().1, "ok");
         }
@@ -653,9 +810,7 @@ mod tests {
             .unwrap();
         })
         .await;
-        let (status, body) = text(&HttpClient::new(&TrustStore::bundled()), get(port, "/"))
-            .await
-            .unwrap();
+        let (status, body) = text(&new_client(), get(port, "/")).await.unwrap();
         assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
     }
 
@@ -668,7 +823,7 @@ mod tests {
                 .unwrap();
         })
         .await;
-        let client = HttpClient::new(&TrustStore::bundled());
+        let client = new_client();
         assert_eq!(text(&client, get(port, "/")).await.unwrap().1, "all of it");
         assert_eq!(text(&client, get(port, "/")).await.unwrap().1, "all of it");
         assert_eq!(connections.load(Ordering::SeqCst), 2);
@@ -681,9 +836,7 @@ mod tests {
             s.write_all(b"HTTP/1.0 200 OK\r\n\r\nold").await.unwrap();
         })
         .await;
-        let err = text(&HttpClient::new(&TrustStore::bundled()), get(port, "/"))
-            .await
-            .unwrap_err();
+        let err = text(&new_client(), get(port, "/")).await.unwrap_err();
         assert!(err.contains("other than 1.1"), "{err}");
     }
 
@@ -703,19 +856,137 @@ mod tests {
         .await;
         let endless = futures_util::stream::unfold((), |()| async {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            Some((Ok(vec![b'x'; 1024]), ()))
+            Some((Ok(Bytes::from(vec![b'x'; 1024])), ()))
         })
         .boxed();
         let mut put = get(port, "/upload");
         put.method = Method::PUT;
         put.body = Body::Stream(endless);
-        let response = tokio::time::timeout(
-            Duration::from_secs(5),
-            HttpClient::new(&TrustStore::bundled()).send(put),
-        )
-        .await
-        .expect("the answer must not wait for the upload")
-        .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), new_client().send(put))
+            .await
+            .expect("the answer must not wait for the upload")
+            .unwrap();
         assert_eq!(response.status, StatusCode::from_u16(413).unwrap());
+    }
+
+    /// Whether the server's end of a connection sees it close soon.
+    async fn sees_a_close(socket: &mut TcpStream) -> bool {
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), socket.read_to_end(&mut rest));
+        read.await.is_ok()
+    }
+
+    /// A server that reads a request's head, answers `answer`, and reports
+    /// whether the connection then closes.
+    async fn answers_then_waits(
+        answer: &'static [u8],
+    ) -> (u16, tokio::sync::mpsc::UnboundedReceiver<bool>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (port, _) = scripted(move |mut s, _| {
+            let tx = tx.clone();
+            async move {
+                read_head(&mut s).await;
+                s.write_all(answer).await.unwrap();
+                let _ = tx.send(sees_a_close(&mut s).await);
+            }
+        })
+        .await;
+        (port, rx)
+    }
+
+    fn endless() -> Body {
+        let chunks = futures_util::stream::unfold((), |()| async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Some((Ok(Bytes::from_static(b"x")), ()))
+        });
+        Body::Stream(chunks.boxed())
+    }
+
+    /// Cancelling is dropping: the connection closes, upload and all, whether
+    /// the response has begun or not.
+    #[tokio::test]
+    async fn dropping_a_request_or_its_response_closes_the_connection() {
+        for body in [Body::Empty, endless()] {
+            let (port, mut closed) = answers_then_waits(b"").await;
+            let mut post = get(port, "/");
+            post.body = body;
+            let client = new_client();
+            let waited = tokio::time::timeout(Duration::from_millis(200), client.send(post));
+            assert!(waited.await.is_err(), "answered too soon");
+            assert_eq!(closed.recv().await, Some(true));
+        }
+        for body in [Body::Empty, endless()] {
+            // A body the server never finishes, dropped while it is waited for.
+            let (port, mut closed) =
+                answers_then_waits(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf").await;
+            let mut post = get(port, "/");
+            post.body = body;
+            let client = new_client();
+            let mut response = client.send(post).await.unwrap();
+            assert_eq!(response.body.chunk().await.unwrap().unwrap(), "half");
+            drop(response);
+            assert_eq!(closed.recv().await, Some(true));
+        }
+    }
+
+    /// The caller's error ends the request at once: the server, still waiting
+    /// for the rest of the body, will never answer it.
+    #[tokio::test]
+    async fn a_failed_upload_fails_the_request() {
+        let (port, mut closed) = answers_then_waits(b"").await;
+        let mut post = get(port, "/");
+        post.method = Method::POST;
+        post.body = Body::Stream(
+            futures_util::stream::iter([Ok(Bytes::from_static(b"x")), Err("disk".into())]).boxed(),
+        );
+        let client = new_client();
+        let sent = tokio::time::timeout(Duration::from_secs(5), client.send(post));
+        let error = sent.await.expect("it must not hang").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Request, "{error}");
+        let source = std::error::Error::source(&error).unwrap();
+        assert_eq!(source.to_string(), "disk");
+        assert_eq!(closed.recv().await, Some(true));
+    }
+
+    /// Everything after the head arrives in one read and is more than one
+    /// frame: the rest of it is handed over without waiting for more.
+    #[tokio::test]
+    async fn a_large_body_on_a_kept_connection_does_not_wait_for_more() {
+        let body = vec![b'z'; 300_000];
+        for chunked in [false, true] {
+            let framed = if chunked {
+                let mut out = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                for chunk in body.chunks(100_000) {
+                    out.extend(format!("{:x}\r\n", chunk.len()).as_bytes());
+                    out.extend(chunk);
+                    out.extend(b"\r\n");
+                }
+                out.extend(b"0\r\n\r\n");
+                out
+            } else {
+                let mut out = b"HTTP/1.1 200 OK\r\nContent-Length: 300000\r\n\r\n".to_vec();
+                out.extend(&body);
+                out
+            };
+            let framed = Arc::new(framed);
+            let (port, connections) = scripted(move |mut s, _| {
+                let framed = framed.clone();
+                async move {
+                    while read_head(&mut s).await.is_some() {
+                        s.write_all(&framed).await.unwrap();
+                    }
+                }
+            })
+            .await;
+            let client = new_client();
+            for _ in 0..3 {
+                let whole = tokio::time::timeout(Duration::from_secs(10), async {
+                    let response = client.send(get(port, "/")).await.unwrap();
+                    response.body.bytes(1 << 20).await.unwrap()
+                });
+                assert!(whole.await.expect("it must not hang") == body);
+            }
+            assert_eq!(connections.load(Ordering::SeqCst), 1);
+        }
     }
 }

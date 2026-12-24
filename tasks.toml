@@ -60,6 +60,10 @@ run = "./scripts/check-hpack-tables.sh"
 [tasks.fuzz]
 run = "./scripts/fuzz.sh"
 
+# Our client against ES-Runtime's, which must be beside this repository.
+[tasks."bench:client"]
+run = "./scripts/bench-client.sh"
+
 # What a pull request must pass, needing nothing beyond a Rust toolchain.
 # `msrv`, `deny`, `test:hpack`, `hpack:check` and `fuzz` need extra tools or a
 # download and run as their own CI jobs.

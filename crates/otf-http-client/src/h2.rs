@@ -1,7 +1,6 @@
-//! The HTTP client's HTTP/2 (DECISIONS D217, phase 3): one task per
-//! connection drives `es-runtime-http`'s connection state machine, and
-//! requests reach it as commands. The pool ([`super::select`]) decides
-//! which connection a request goes on; this module carries it there.
+//! HTTP/2: one task per connection drives [`otf_http_proto`]'s connection state
+//! machine, and requests reach it as commands. The pool ([`crate::select`])
+//! decides which connection a request goes on; this module carries it there.
 //!
 //! A connection is handed out only once the server's first SETTINGS has
 //! arrived, and only while it has a stream free under the server's
@@ -12,62 +11,46 @@
 //! as the caller takes each frame, so a slow reader holds at most a window per
 //! stream. A request body is pulled only as the server's windows let it out.
 //!
-//! A request the server never processed — refused with `REFUSED_STREAM`, or
-//! above the last stream a GOAWAY covered — fails as retryable: RFC 9113 §8.7
+//! A request the server never processed (refused with `REFUSED_STREAM`, or
+//! above the last stream a GOAWAY covered) fails as retryable: RFC 9113 §8.7
 //! makes it safe to send again on another connection, whatever its method.
 
 use std::collections::HashMap;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use crate::client::types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
-use bytes::Bytes;
-use es_runtime_common::ErrorCode as Code;
-use es_runtime_http::h2::ErrorCode;
-use es_runtime_http::h2::conn::{Config, Connection, Event};
-use es_runtime_providers::{ByteStream, ProviderError};
+use bytes::{Buf, Bytes};
 use futures_util::FutureExt as _;
 use futures_util::future::BoxFuture;
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
+use otf_http_net::TlsFacts;
+use otf_http_proto::h2::ErrorCode;
+use otf_http_proto::h2::conn::{Connection, Event};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::client::select::{BoxError, Exchange, Frame, Response};
-use crate::client::{Body, Conn};
-
-/// How long a connection with no open stream is kept.
-const IDLE: Duration = Duration::from_secs(90);
+use crate::client::{Body, BodyStream, Limits};
+use crate::conn::Conn;
+use crate::error::BoxError;
+use crate::select::{Answer, Exchange, Failure, Frame};
+use crate::{Error, ErrorKind, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 
 /// How long the server has to send its first SETTINGS after the preface.
 const SETTINGS_WAIT: Duration = Duration::from_secs(10);
 
-type FrameResult = Result<Frame, BoxError>;
+type FrameResult = Result<Frame, Error>;
 
 /// The most ready commands and wakes handled before a write, and the most
-/// output held back for them — the server driver's bound. Checked here with
-/// `bench/compare-fetch-h2.sh` (30,000 GETs, 100 at a time): a write per
-/// command 1,037 ms at 35.8 µs of CPU per request (hyper's client: 1,163 ms,
-/// 34.0 µs); 8, 938 ms at 31.4 µs; 32 quicker there (868 ms) but more CPU
-/// per request, and slower on uploads.
+/// output held back for them. ES-Runtime measured a write per command, 8 and 32:
+/// 8 took the least CPU per request.
 const MAX_GATHER: usize = 8;
 const GATHER_BYTES: usize = 64 * 1024;
 
-/// Why a request failed, and whether the server is known not to have
-/// processed it.
-pub(crate) struct H2Failure {
-    pub(crate) error: ProviderError,
-    /// Never processed: safe to send again elsewhere (RFC 9113 §8.7).
-    pub(crate) retry: bool,
-}
-
-fn reset_error(message: impl Into<String>) -> ProviderError {
-    ProviderError::Coded {
-        code: Code::ConnectionReset,
-        message: message.into(),
-    }
+fn failure(error: Error, retry: bool) -> Failure {
+    Failure { error, retry }
 }
 
 struct Shared {
@@ -77,8 +60,8 @@ struct Shared {
     max: AtomicU32,
     /// The connection takes no new streams (ended, failed or going away).
     closed: AtomicBool,
-    /// What the connection's TLS handshake agreed (D281), for every response.
-    tls: Option<Arc<es_runtime_providers::TlsFacts>>,
+    /// What the connection's TLS handshake agreed, for every response.
+    tls: Option<Arc<TlsFacts>>,
 }
 
 /// A handle on one HTTP/2 connection; clones share it.
@@ -107,7 +90,7 @@ enum Command {
     Open {
         fields: Vec<(Vec<u8>, Vec<u8>)>,
         body: Body,
-        reply: oneshot::Sender<Result<Head, H2Failure>>,
+        reply: oneshot::Sender<Result<Head, Failure>>,
         /// Dropped by the caller when it stops caring — before the response,
         /// or by dropping the body — which resets the stream.
         cancel: oneshot::Receiver<()>,
@@ -125,7 +108,7 @@ struct Head {
 impl H2Conn {
     /// Starts HTTP/2 on `conn` (ALPN chose it) and returns once the server's
     /// first SETTINGS has arrived, so its limits are known.
-    pub(crate) async fn start(conn: Conn) -> Result<H2Conn, ProviderError> {
+    pub(crate) async fn start(conn: Conn, limits: &Limits) -> Result<H2Conn, Error> {
         let (cmd, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             active: AtomicU32::new(0),
@@ -135,22 +118,21 @@ impl H2Conn {
         });
         let (ready_tx, ready_rx) = oneshot::channel();
         let driver = Driver {
-            conn: Connection::client(Config::default()),
+            conn: Connection::client(limits.h2),
             streams: HashMap::new(),
             wakes: FuturesUnordered::new(),
             shared: shared.clone(),
             ready: Some(ready_tx),
+            idle: limits.idle,
         };
         tokio::spawn(driver.run(conn, rx));
         match tokio::time::timeout(SETTINGS_WAIT, ready_rx).await {
             Ok(Ok(())) => Ok(H2Conn { cmd, shared }),
-            Ok(Err(_)) => Err(reset_error(
-                "request failed: the connection closed before HTTP/2 began",
-            )),
-            Err(_) => Err(ProviderError::Coded {
-                code: Code::TimedOut,
-                message: "request failed: the server sent no HTTP/2 SETTINGS".to_string(),
-            }),
+            Ok(Err(_)) => Err(Error::closed("the connection closed before HTTP/2 began")),
+            Err(_) => Err(
+                Error::new(ErrorKind::Connect, "the server sent no HTTP/2 SETTINGS")
+                    .with_io(std::io::ErrorKind::TimedOut),
+            ),
         }
     }
 
@@ -167,7 +149,7 @@ impl H2Conn {
         let max = self.shared.max.load(Ordering::Acquire);
         self.shared
             .active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < max).then_some(n + 1)
             })
             .ok()?;
@@ -186,7 +168,7 @@ impl Reservation {
         exchange: &Exchange<'_>,
         secure: bool,
         body: Body,
-    ) -> Result<Response, H2Failure> {
+    ) -> Result<Answer, Failure> {
         let fields = request_fields(exchange, secure, &body);
         let (reply, reply_rx) = oneshot::channel();
         let (cancel_tx, cancel) = oneshot::channel();
@@ -202,22 +184,17 @@ impl Reservation {
             .is_err()
         {
             self.conn.shared.active.fetch_sub(1, Ordering::AcqRel);
-            return Err(H2Failure {
-                error: reset_error("request failed: the connection closed"),
-                retry: true,
-            });
+            return Err(failure(Error::closed("the connection closed"), true));
         }
         // A driver that ended with the command still queued never opened it.
-        let head = reply_rx.await.map_err(|_| H2Failure {
-            error: reset_error("request failed: the connection closed"),
-            retry: true,
-        })??;
-        let status = StatusCode::from_u16(head.status).map_err(|_| H2Failure {
-            error: ProviderError::Coded {
-                code: Code::Protocol,
-                message: "request failed: invalid status code".to_string(),
-            },
-            retry: false,
+        let head = reply_rx
+            .await
+            .map_err(|_| failure(Error::closed("the connection closed"), true))??;
+        let status = StatusCode::from_u16(head.status).map_err(|_| {
+            failure(
+                Error::new(ErrorKind::Protocol, "the response's status is not one"),
+                false,
+            )
         })?;
         let body = H2Body {
             rx: head.body,
@@ -225,7 +202,7 @@ impl Reservation {
             cmd,
             _cancel: cancel_tx,
         };
-        Ok(Response {
+        Ok(Answer {
             status,
             version: Version::Http2,
             headers: head.headers,
@@ -239,11 +216,6 @@ impl Reservation {
 /// pseudo-header fields, then the headers without those that describe an
 /// HTTP/1.1 connection, and the body's length when it has one.
 fn request_fields(exchange: &Exchange<'_>, secure: bool, body: &Body) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let path = if exchange.target.starts_with('/') || exchange.target == "*" {
-        exchange.target
-    } else {
-        "/"
-    };
     let mut fields = vec![
         (
             b":method".to_vec(),
@@ -254,7 +226,7 @@ fn request_fields(exchange: &Exchange<'_>, secure: bool, body: &Body) -> Vec<(Ve
             if secure { &b"https"[..] } else { &b"http"[..] }.to_vec(),
         ),
         (b":authority".to_vec(), exchange.host.as_bytes().to_vec()),
-        (b":path".to_vec(), path.as_bytes().to_vec()),
+        (b":path".to_vec(), exchange.target.as_bytes().to_vec()),
     ];
     let mut has_length = false;
     for (name, value) in exchange.headers {
@@ -292,7 +264,7 @@ struct H2Body {
     _cancel: oneshot::Sender<()>,
 }
 
-impl futures_core::Stream for H2Body {
+impl Stream for H2Body {
     type Item = FrameResult;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<FrameResult>> {
@@ -309,15 +281,15 @@ impl futures_core::Stream for H2Body {
 /// One request's state on the connection.
 struct Req {
     /// Where the response head goes, until it has arrived.
-    reply: Option<oneshot::Sender<Result<Head, H2Failure>>>,
+    reply: Option<oneshot::Sender<Result<Head, Failure>>>,
     /// Where the body goes, until it has ended.
     body_tx: Option<mpsc::UnboundedSender<FrameResult>>,
     /// Request body bytes waiting for window.
-    pending: Vec<u8>,
+    pending: Bytes,
     /// The request body ends with `pending`.
     end: bool,
     /// A streamed request body, parked between chunks.
-    upload: Option<ByteStream>,
+    upload: Option<BodyStream>,
     /// The request has gone out whole.
     sent: bool,
 }
@@ -325,7 +297,7 @@ struct Req {
 enum Wake {
     Read(std::io::Result<usize>),
     Cmd(Option<Command>),
-    Chunk(u32, Option<Result<Vec<u8>, ProviderError>>, ByteStream),
+    Chunk(u32, Option<Result<Bytes, BoxError>>, BodyStream),
     Cancelled(u32),
     Idle,
 }
@@ -336,32 +308,67 @@ struct Driver {
     wakes: FuturesUnordered<BoxFuture<'static, Wake>>,
     shared: Arc<Shared>,
     ready: Option<oneshot::Sender<()>>,
+    /// How long the connection is kept with no open stream.
+    idle: Duration,
 }
 
-fn pull(stream: u32, mut body: ByteStream) -> BoxFuture<'static, Wake> {
+fn pull(stream: u32, mut body: BodyStream) -> BoxFuture<'static, Wake> {
     Box::pin(async move {
         let item = body.next().await;
         Wake::Chunk(stream, item, body)
     })
 }
 
-async fn sleep_or_never(idle: bool) {
-    if idle {
-        tokio::time::sleep(IDLE).await;
-    } else {
-        std::future::pending::<()>().await;
+async fn sleep_or_never(idle: Option<Duration>) {
+    match idle {
+        Some(idle) => tokio::time::sleep(idle).await,
+        None => std::future::pending::<()>().await,
     }
 }
 
 impl Driver {
+    /// The next thing to act on once nothing is ready to be gathered: bytes
+    /// from the server first, since commands were already taken before the
+    /// last write. Dropping what did not finish loses nothing.
+    async fn next_wake(
+        &mut self,
+        io: &mut Conn,
+        buf: &mut Vec<u8>,
+        rx: &mut mpsc::UnboundedReceiver<Command>,
+        handles_gone: bool,
+    ) -> Wake {
+        buf.reserve(16 * 1024);
+        let idle = self.streams.is_empty().then_some(self.idle);
+        let wakes = &mut self.wakes;
+        let mut read = pin!(io.read_buf(buf));
+        let mut command = pin!(rx.recv());
+        let mut sleep = pin!(sleep_or_never(idle));
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(n) = read.as_mut().poll(cx) {
+                return Poll::Ready(Wake::Read(n));
+            }
+            if !handles_gone && let Poll::Ready(command) = command.as_mut().poll(cx) {
+                return Poll::Ready(Wake::Cmd(command));
+            }
+            if let Poll::Ready(Some(wake)) = wakes.poll_next_unpin(cx) {
+                return Poll::Ready(wake);
+            }
+            sleep.as_mut().poll(cx).map(|()| Wake::Idle)
+        })
+        .await
+    }
+
     async fn run(mut self, mut io: Conn, mut rx: mpsc::UnboundedReceiver<Command>) {
         let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+        // How the server broke the protocol, if it did.
+        let mut broke = None;
         let mut gathered = 0usize;
+        // Every handle is gone, so no command can come.
+        let mut handles_gone = false;
         loop {
-            // Requests issued together — a `Promise.all` of fetches — and
-            // anything else already ready are taken before writing, so they
-            // leave as one write rather than a write each; bounded as the
-            // server's driver bounds it (`h2_conn::MAX_GATHER`).
+            // Requests issued together, and anything else already ready, are
+            // taken before writing, so they leave as one write rather than a
+            // write each.
             let ready = if gathered < MAX_GATHER && self.conn.output().len() < GATHER_BYTES {
                 match rx.try_recv() {
                     Ok(command) => Some(Wake::Cmd(Some(command))),
@@ -389,13 +396,8 @@ impl Driver {
                 if self.shared.closed.load(Ordering::Acquire) && self.streams.is_empty() {
                     break;
                 }
-                let idle = self.streams.is_empty();
-                tokio::select! {
-                    n = async { buf.reserve(16 * 1024); io.read_buf(&mut buf).await } => Wake::Read(n),
-                    c = rx.recv() => Wake::Cmd(c),
-                    Some(w) = self.wakes.next() => w,
-                    () = sleep_or_never(idle) => Wake::Idle,
-                }
+                self.next_wake(&mut io, &mut buf, &mut rx, handles_gone)
+                    .await
             };
             match wake {
                 Wake::Read(Ok(0) | Err(_)) => break,
@@ -404,7 +406,7 @@ impl Driver {
                         buf.drain(..used);
                     }
                     Err(e) => {
-                        tracing::debug!(target: "runtime::fetch", error = %e, "HTTP/2 connection ended with an error");
+                        broke = Some(e);
                         // GOAWAY is queued: write it, then end.
                         let n = self.conn.output().len();
                         let _ = io.write_all(self.conn.output()).await;
@@ -412,8 +414,8 @@ impl Driver {
                         break;
                     }
                 },
-                // Every handle is gone: no request can come any more.
                 Wake::Cmd(None) => {
+                    handles_gone = true;
                     self.shared.closed.store(true, Ordering::Release);
                     if self.streams.is_empty() {
                         self.conn.go_away(ErrorCode::NoError);
@@ -456,22 +458,19 @@ impl Driver {
         }
         // However it ended: no new streams, and every open one fails.
         self.shared.closed.store(true, Ordering::Release);
+        let error = match broke {
+            Some(e) => Error::new(ErrorKind::Protocol, format!("the server broke HTTP/2: {e}")),
+            None => Error::closed("the connection closed before the response completed"),
+        };
         let ids: Vec<u32> = self.streams.keys().copied().collect();
         for id in ids {
-            self.fail(
-                id,
-                reset_error("request failed: the connection closed before the response completed"),
-                false,
-            );
+            self.fail(id, error.clone(), false);
         }
         // Commands that arrived too late were never opened.
         rx.close();
         while let Ok(Command::Open { reply, .. }) = rx.try_recv() {
             self.shared.active.fetch_sub(1, Ordering::AcqRel);
-            let _ = reply.send(Err(H2Failure {
-                error: reset_error("request failed: the connection closed"),
-                retry: true,
-            }));
+            let _ = reply.send(Err(failure(Error::closed("the connection closed"), true)));
         }
     }
 
@@ -479,7 +478,7 @@ impl Driver {
         &mut self,
         fields: Vec<(Vec<u8>, Vec<u8>)>,
         body: Body,
-        reply: oneshot::Sender<Result<Head, H2Failure>>,
+        reply: oneshot::Sender<Result<Head, Failure>>,
         cancel: oneshot::Receiver<()>,
     ) {
         let end = matches!(body, Body::Empty);
@@ -488,17 +487,14 @@ impl Driver {
             Ok(stream) => stream,
             Err(e) => {
                 self.shared.active.fetch_sub(1, Ordering::AcqRel);
-                let _ = reply.send(Err(H2Failure {
-                    error: reset_error(format!("request failed: {e}")),
-                    retry: true,
-                }));
+                let _ = reply.send(Err(failure(Error::closed(&e.to_string()), true)));
                 return;
             }
         };
         let mut req = Req {
             reply: Some(reply),
             body_tx: None,
-            pending: Vec::new(),
+            pending: Bytes::new(),
             end: false,
             upload: None,
             sent: end,
@@ -506,7 +502,7 @@ impl Driver {
         match body {
             Body::Empty => {}
             Body::Bytes(bytes) => {
-                req.pending = bytes.to_vec();
+                req.pending = bytes;
                 req.end = true;
             }
             Body::Stream(upload) => self.wakes.push(pull(stream, upload)),
@@ -519,12 +515,7 @@ impl Driver {
         self.flush(stream);
     }
 
-    fn chunk(
-        &mut self,
-        stream: u32,
-        item: Option<Result<Vec<u8>, ProviderError>>,
-        upload: ByteStream,
-    ) {
+    fn chunk(&mut self, stream: u32, item: Option<Result<Bytes, BoxError>>, upload: BodyStream) {
         let Some(req) = self.streams.get_mut(&stream) else {
             return;
         };
@@ -537,7 +528,7 @@ impl Driver {
             Some(Err(e)) => {
                 // The upload failed: the request is abandoned.
                 self.conn.reset(stream, ErrorCode::Cancel);
-                self.fail(stream, e, false);
+                self.fail(stream, Error::upload(e), false);
                 return;
             }
         }
@@ -555,7 +546,7 @@ impl Driver {
         }
         match self.conn.send_data(stream, &req.pending, req.end) {
             Ok(n) => {
-                req.pending.drain(..n);
+                req.pending.advance(n);
             }
             Err(_) => {
                 // The stream closed for sending (the server answered and
@@ -662,9 +653,7 @@ impl Driver {
                 let retry = code == ErrorCode::RefusedStream;
                 self.fail(
                     stream,
-                    reset_error(format!(
-                        "request failed: the server reset the stream ({code:?})"
-                    )),
+                    Error::closed(&format!("the HTTP/2 stream was reset ({code:?})")),
                     retry,
                 );
             }
@@ -689,11 +678,7 @@ impl Driver {
                     .collect();
                 for id in unprocessed {
                     self.conn.reset(id, ErrorCode::Cancel);
-                    self.fail(
-                        id,
-                        reset_error("request failed: the server is going away"),
-                        true,
-                    );
+                    self.fail(id, Error::closed("the server is going away"), true);
                 }
             }
         }
@@ -708,15 +693,15 @@ impl Driver {
 
     /// Fails `stream` with `error`: its caller, if still waiting for the
     /// head, or its body's reader.
-    fn fail(&mut self, stream: u32, error: ProviderError, retry: bool) {
+    fn fail(&mut self, stream: u32, error: Error, retry: bool) {
         let Some(mut req) = self.streams.remove(&stream) else {
             return;
         };
         self.shared.active.fetch_sub(1, Ordering::AcqRel);
         if let Some(reply) = req.reply.take() {
-            let _ = reply.send(Err(H2Failure { error, retry }));
+            let _ = reply.send(Err(failure(error, retry)));
         } else if let Some(tx) = req.body_tx.take() {
-            let _ = tx.send(Err(Box::new(error)));
+            let _ = tx.send(Err(error));
         }
     }
 
@@ -739,169 +724,59 @@ impl Driver {
     }
 }
 
-/// `fetch` over HTTP/2 against our own server driver on TLS: how many
-/// connections a burst of requests makes, that the server's stream limit is
-/// kept, and that requests the server never processed are sent again.
+/// HTTP/2 against a server on TLS: how many connections a burst of requests
+/// makes, that the server's stream limit is kept, and that requests the server
+/// never processed are sent again.
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use crate::client::types::{Method, StatusCode, Version};
-    use es_runtime_http::h2::conn::Config;
-    use es_runtime_providers::{HttpServerBody, HttpServerResponse};
     use futures_util::StreamExt;
-    use tokio::net::TcpListener;
-    use tokio::sync::{mpsc, watch};
-    use tokio_rustls::TlsAcceptor;
-    use tokio_rustls::rustls::ServerConfig;
-    use tokio_rustls::rustls::crypto::aws_lc_rs;
-    use url::Url;
+    use otf_http_net::{Connector, Resolver, TlsProfile, TrustStore};
+    use otf_http_proto::h2::conn::Config;
 
-    use crate::client::{Body, HttpClient, Outbound};
-    use crate::h2_conn::{ConnContext, serve};
-    use crate::system_http::Pending;
-    use crate::trust::test_pki::Ca;
+    use crate::test_h2::{H2Server, Script, start};
+    use crate::{Body, Client, ErrorKind, Method, Request, Response, StatusCode, Target, Version};
 
-    struct Server {
-        port: u16,
-        ca: Ca,
-        /// TCP connections accepted.
-        connections: Arc<AtomicUsize>,
-        /// The most requests the guest held at once on any one connection.
-        peak_per_connection: Arc<AtomicUsize>,
-        /// Requests the guest saw.
-        requests: Arc<AtomicUsize>,
+    fn client(trust: &TrustStore) -> Client {
+        let tls = trust.client_config(TlsProfile::Default, &[]).unwrap();
+        Client::new(Connector::new(Resolver::System), tls)
     }
 
-    /// A TLS server speaking `alpn`, answering each request after `hold`.
-    async fn server(config: Config, hold: Duration, alpn: &[&str]) -> Server {
-        server_draining(config, hold, alpn, 0).await
+    async fn server(config: Config, hold: Duration) -> H2Server {
+        start(Script {
+            config,
+            hold,
+            ..Script::default()
+        })
+        .await
     }
 
-    /// The same, with its first `drain` connections going away as soon as
-    /// they start — what a server restarting does to the connections it has.
-    async fn server_draining(
-        config: Config,
-        hold: Duration,
-        alpn: &[&str],
-        drain: usize,
-    ) -> Server {
-        let ca = Ca::new("H2 Client CA");
-        let leaf = ca.leaf(&["localhost"]);
-        let mut tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(leaf.chain, leaf.key)
-            .unwrap();
-        tls.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
-        let acceptor = TlsAcceptor::from(Arc::new(tls));
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let connections = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let requests = Arc::new(AtomicUsize::new(0));
-        let (c, p, r) = (connections.clone(), peak.clone(), requests.clone());
-        let h2 = alpn.contains(&"h2");
-        tokio::spawn(async move {
-            loop {
-                let Ok((tcp, _)) = listener.accept().await else {
-                    return;
-                };
-                c.fetch_add(1, Ordering::SeqCst);
-                let acceptor = acceptor.clone();
-                let (p, r, c) = (p.clone(), r.clone(), c.clone());
-                tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(tcp).await else {
-                        return;
-                    };
-                    let (tx, mut rx) = mpsc::channel::<Pending>(1024);
-                    let draining = c.load(Ordering::SeqCst) <= drain;
-                    let (_drain, drain_rx) = watch::channel(draining);
-                    let held = Arc::new(AtomicUsize::new(0));
-                    tokio::spawn(async move {
-                        while let Some((request, answer, _, _)) = rx.recv().await {
-                            r.fetch_add(1, Ordering::SeqCst);
-                            let now = held.fetch_add(1, Ordering::SeqCst) + 1;
-                            p.fetch_max(now, Ordering::SeqCst);
-                            let held = held.clone();
-                            tokio::spawn(async move {
-                                if let HttpServerBody::Stream(mut body) = request.body {
-                                    while body.next().await.is_some() {}
-                                }
-                                tokio::time::sleep(hold).await;
-                                held.fetch_sub(1, Ordering::SeqCst);
-                                let _ = answer.send(HttpServerResponse {
-                                    status: 200,
-                                    headers: vec![("content-length".into(), "99".into())],
-                                    body: HttpServerBody::Bytes(request.method.into_bytes()),
-                                    trailers: None,
-                                });
-                            });
-                        }
-                    });
-                    let ctx = ConnContext {
-                        tx,
-                        origin: Arc::from(format!("https://127.0.0.1:{port}").as_str()),
-                        peer_host: Arc::from("127.0.0.1"),
-                        peer_port: 0,
-                        peer_certificate: None,
-                        tls: None,
-                        drain_rx,
-                        keep_alive: None,
-                        body_limit: None,
-                        max_body: None,
-                        config,
-                    };
-                    if h2 {
-                        serve(tls, Vec::new(), ctx).await;
-                    } else {
-                        let ctx = crate::h1_conn::ConnContext {
-                            tx: ctx.tx,
-                            origin: ctx.origin,
-                            peer_host: ctx.peer_host,
-                            peer_port: 0,
-                            peer_certificate: None,
-                            tls: None,
-                            drain_rx: ctx.drain_rx,
-                            header_read: None,
-                            body_limit: None,
-                            max_body: None,
-                            limits: es_runtime_http::h1::Limits::default(),
-                        };
-                        crate::h1_conn::serve(tls, Vec::new(), ctx).await;
-                    }
-                });
+    fn request(method: Method, port: u16) -> Request {
+        let target = Target::new("https", "localhost", Some(port), "/").unwrap();
+        Request::new(method, target)
+    }
+
+    /// Waits for what another task is about to count.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
             }
-        });
-        Server {
-            port,
-            ca,
-            connections,
-            peak_per_connection: peak,
-            requests,
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        panic!("{what} did not happen");
     }
 
-    async fn burst(
-        client: &HttpClient,
-        port: u16,
-        n: usize,
-    ) -> Vec<(StatusCode, Version, Vec<u8>)> {
-        let url = Url::parse(&format!("https://localhost:{port}/")).unwrap();
+    async fn burst(client: &Client, port: u16, n: usize) -> Vec<(StatusCode, Version, Vec<u8>)> {
         let requests = (0..n).map(|_| {
             let client = client.clone();
-            let url = url.clone();
             async move {
-                let response = client.send(Outbound::get(url)).await.unwrap();
-                let mut body = Vec::new();
-                let mut stream = response.body;
-                while let Some(chunk) = stream.next().await {
-                    body.extend(chunk.unwrap());
-                }
-                (response.status, response.version, body)
+                let response = client.send(request(Method::GET, port)).await.unwrap();
+                let (status, version) = (response.status, response.version);
+                let body = response.body.bytes(1 << 20).await.unwrap();
+                (status, version, body)
             }
         });
         futures_util::future::join_all(requests).await
@@ -911,8 +786,8 @@ mod tests {
     /// connect in flight and share it, rather than each opening its own.
     #[tokio::test]
     async fn a_burst_to_a_new_origin_shares_one_connection() {
-        let s = server(Config::default(), Duration::from_millis(50), &["h2"]).await;
-        let client = HttpClient::new(&s.ca.trust());
+        let s = server(Config::default(), Duration::from_millis(50)).await;
+        let client = client(&s.ca.trust());
         let answers = burst(&client, s.port, 40).await;
         assert!(
             answers
@@ -920,18 +795,18 @@ mod tests {
                 .all(|(st, v, b)| *st == StatusCode::OK && *v == Version::Http2 && b == b"GET")
         );
         assert_eq!(
-            s.connections.load(Ordering::SeqCst),
+            s.counts.connections.load(Ordering::SeqCst),
             1,
             "one connection for the burst"
         );
         assert_eq!(
-            s.peak_per_connection.load(Ordering::SeqCst),
+            s.counts.peak.load(Ordering::SeqCst),
             40,
             "all on it at once"
         );
         // And the next wave reuses it.
         burst(&client, s.port, 10).await;
-        assert_eq!(s.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(s.counts.connections.load(Ordering::SeqCst), 1);
     }
 
     /// Gap 2: the server's SETTINGS_MAX_CONCURRENT_STREAMS is kept; past it,
@@ -946,16 +821,16 @@ mod tests {
         // on any runner: with a shorter hold a slow one (Windows CI) started the
         // last requests after the first had finished, and the client rightly
         // reused the freed streams, opening two connections, not three.
-        let s = server(config, Duration::from_millis(1000), &["h2"]).await;
-        let client = HttpClient::new(&s.ca.trust());
+        let s = server(config, Duration::from_millis(1000)).await;
+        let client = client(&s.ca.trust());
         let answers = burst(&client, s.port, 10).await;
         assert!(answers.iter().all(|(st, ..)| *st == StatusCode::OK));
         assert!(
-            s.peak_per_connection.load(Ordering::SeqCst) <= 4,
+            s.counts.peak.load(Ordering::SeqCst) <= 4,
             "a connection carried more streams than its server allows"
         );
         assert_eq!(
-            s.connections.load(Ordering::SeqCst),
+            s.counts.connections.load(Ordering::SeqCst),
             3,
             "10 requests, 4 per connection"
         );
@@ -970,47 +845,27 @@ mod tests {
             max_concurrent_streams: 4,
             ..Config::default()
         };
-        let s = server(config, Duration::ZERO, &["h2"]).await;
-        let client = HttpClient::new(&s.ca.trust());
+        let s = server(config, Duration::ZERO).await;
+        let client = client(&s.ca.trust());
         for i in 0..20 {
             let answers = burst(&client, s.port, 1).await;
             assert_eq!(answers[0].0, StatusCode::OK, "request {i}");
         }
-        assert_eq!(s.connections.load(Ordering::SeqCst), 1);
-    }
-
-    /// An origin that turns out to be HTTP/1.1 waits only for its first
-    /// connect, then connects in parallel — concurrency there *is* more
-    /// connections — and is known from then on.
-    #[tokio::test]
-    async fn an_http1_origin_still_gets_parallel_connections() {
-        let s = server(Config::default(), Duration::from_millis(50), &["http/1.1"]).await;
-        let client = HttpClient::new(&s.ca.trust());
-        let answers = burst(&client, s.port, 8).await;
-        assert!(
-            answers
-                .iter()
-                .all(|(st, v, _)| *st == StatusCode::OK && *v == Version::Http11)
-        );
-        assert!(
-            s.connections.load(Ordering::SeqCst) >= 2,
-            "HTTP/1.1 requests must not queue on one connection"
-        );
+        assert_eq!(s.counts.connections.load(Ordering::SeqCst), 1);
     }
 
     /// A response to HEAD states the length a GET would have had and carries
     /// no body; it is not a short body.
     #[tokio::test]
     async fn a_head_response_with_a_length_is_not_a_short_body() {
-        let s = server(Config::default(), Duration::ZERO, &["h2"]).await;
-        let client = HttpClient::new(&s.ca.trust());
-        let url = Url::parse(&format!("https://localhost:{}/", s.port)).unwrap();
-        let mut head = Outbound::get(url);
-        head.method = Method::HEAD;
-        let response = client.send(head).await.unwrap();
+        let s = server(Config::default(), Duration::ZERO).await;
+        let client = client(&s.ca.trust());
+        let mut response = client.send(request(Method::HEAD, s.port)).await.unwrap();
         assert_eq!(response.status, StatusCode::OK);
-        let mut body = response.body;
-        assert!(body.next().await.is_none(), "no body, and no error");
+        assert!(
+            response.body.next().await.is_none(),
+            "no body, and no error"
+        );
     }
 
     /// A server going away before it took the request: the request was never
@@ -1018,17 +873,19 @@ mod tests {
     /// fresh connection.
     #[tokio::test]
     async fn a_request_the_server_never_processed_is_sent_again() {
-        let s = server_draining(Config::default(), Duration::ZERO, &["h2"], 1).await;
-        let client = HttpClient::new(&s.ca.trust());
-        let url = Url::parse(&format!("https://localhost:{}/", s.port)).unwrap();
-        let mut post = Outbound::get(url);
-        post.method = Method::POST;
+        let s = start(Script {
+            drain: 1,
+            ..Script::default()
+        })
+        .await;
+        let client = client(&s.ca.trust());
+        let mut post = request(Method::POST, s.port);
         post.body = Body::Bytes(b"once".to_vec().into());
         let response = client.send(post).await.unwrap();
         assert_eq!(response.status, StatusCode::OK);
-        assert_eq!(s.connections.load(Ordering::SeqCst), 2);
+        assert_eq!(s.counts.connections.load(Ordering::SeqCst), 2);
         assert_eq!(
-            s.requests.load(Ordering::SeqCst),
+            s.counts.requests.load(Ordering::SeqCst),
             1,
             "processed exactly once"
         );
@@ -1037,20 +894,135 @@ mod tests {
     /// A buffered upload goes out with its length, under the server's windows.
     #[tokio::test]
     async fn an_upload_larger_than_the_window_arrives_whole() {
-        let s = server(Config::default(), Duration::ZERO, &["h2"]).await;
-        let client = HttpClient::new(&s.ca.trust());
-        let url = Url::parse(&format!("https://localhost:{}/", s.port)).unwrap();
-        let mut post = Outbound::get(url);
-        post.method = Method::POST;
+        let s = server(Config::default(), Duration::ZERO).await;
+        let client = client(&s.ca.trust());
+        let mut post = request(Method::POST, s.port);
         post.body = Body::Bytes(vec![7u8; 3 << 20].into());
         let response = client.send(post).await.unwrap();
         assert_eq!(response.status, StatusCode::OK);
-        let mut text = Vec::new();
-        let mut body = response.body;
-        while let Some(chunk) = body.next().await {
-            text.extend(chunk.unwrap());
+        assert_eq!(response.body.bytes(100).await.unwrap(), b"POST");
+        assert_eq!(s.counts.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(s.counts.received.load(Ordering::SeqCst), 3 << 20);
+    }
+
+    fn chunks(n: usize, size: usize) -> Body {
+        let chunk = bytes::Bytes::from(vec![5u8; size]);
+        Body::Stream(futures_util::stream::iter((0..n).map(move |_| Ok(chunk.clone()))).boxed())
+    }
+
+    #[tokio::test]
+    async fn streamed_uploads_share_a_connection() {
+        let s = server(Config::default(), Duration::ZERO).await;
+        let client = client(&s.ca.trust());
+        let uploads = (0..10).map(|_| {
+            let mut post = request(Method::POST, s.port);
+            post.body = chunks(20, 50_000);
+            client.send(post)
+        });
+        for response in futures_util::future::join_all(uploads).await {
+            let body = response.unwrap().body.bytes(100).await.unwrap();
+            assert_eq!(body, b"POST");
         }
-        assert_eq!(text, b"POST");
-        assert_eq!(s.requests.load(Ordering::SeqCst), 1);
+        assert_eq!(s.counts.received.load(Ordering::SeqCst), 10 * 20 * 50_000);
+        assert_eq!(s.counts.connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// The caller's error abandons the request and comes back as its source.
+    #[tokio::test]
+    async fn a_failed_upload_resets_its_stream_and_fails_the_request() {
+        let s = server(Config::default(), Duration::ZERO).await;
+        let client = client(&s.ca.trust());
+        let mut post = request(Method::POST, s.port);
+        post.body = Body::Stream(
+            futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"x")), Err("disk".into())])
+                .boxed(),
+        );
+        let error = client.send(post).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Request, "{error}");
+        let source = std::error::Error::source(&error).unwrap();
+        assert_eq!(source.to_string(), "disk");
+        until("a reset", || s.counts.resets.load(Ordering::SeqCst) == 1).await;
+        // The connection is still good.
+        burst(&client, s.port, 1).await;
+        assert_eq!(s.counts.connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// A refused stream was never processed, so even a POST goes again, on
+    /// the same connection if it has room.
+    #[tokio::test]
+    async fn a_refused_stream_is_sent_again() {
+        let s = start(Script {
+            refuse_first: true,
+            ..Script::default()
+        })
+        .await;
+        let client = client(&s.ca.trust());
+        let mut post = request(Method::POST, s.port);
+        post.body = Body::Bytes(b"once".to_vec().into());
+        let response = client.send(post).await.unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(s.counts.requests.load(Ordering::SeqCst), 2);
+        // A streamed body is gone: that request fails instead.
+        let s = start(Script {
+            refuse_first: true,
+            ..Script::default()
+        })
+        .await;
+        let mut post = request(Method::POST, s.port);
+        post.body = chunks(1, 1);
+        let error = self::client(&s.ca.trust()).send(post).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Closed, "{error}");
+        assert_eq!(s.counts.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_body_longer_than_the_window_arrives_whole_and_can_be_dropped() {
+        let body: Vec<u8> = (0..5 << 20).map(|i: u32| (i % 251) as u8).collect();
+        let s = start(Script {
+            body: body.clone(),
+            ..Script::default()
+        })
+        .await;
+        let client = client(&s.ca.trust());
+        let get = async || -> Response { client.send(request(Method::GET, s.port)).await.unwrap() };
+        assert!(get().await.body.bytes(body.len()).await.unwrap() == body);
+        // Dropped unread, past the window: its stream is reset, and the next
+        // request has the connection's window to itself.
+        let mut unread = get().await;
+        assert!(unread.body.chunk().await.unwrap().is_ok());
+        drop(unread);
+        until("a reset", || s.counts.resets.load(Ordering::SeqCst) == 1).await;
+        assert!(get().await.body.bytes(body.len()).await.unwrap() == body);
+        assert_eq!(s.counts.connections.load(Ordering::SeqCst), 1);
+    }
+
+    /// Dropping the future is how a request is cancelled, before its response
+    /// as after.
+    #[tokio::test]
+    async fn dropping_a_request_resets_its_stream() {
+        let s = server(Config::default(), Duration::from_secs(60)).await;
+        let client = client(&s.ca.trust());
+        let send = client.send(request(Method::GET, s.port));
+        let waited = tokio::time::timeout(Duration::from_millis(500), send).await;
+        assert!(waited.is_err(), "answered too soon");
+        assert_eq!(s.counts.requests.load(Ordering::SeqCst), 1);
+        until("a reset", || s.counts.resets.load(Ordering::SeqCst) == 1).await;
+        // With the last client gone the connection has no reason to stay.
+        drop(client);
+        until("a close", || s.counts.ended.load(Ordering::SeqCst) == 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_server_that_breaks_http2_is_a_protocol_error() {
+        let s = start(Script {
+            garbage: true,
+            ..Script::default()
+        })
+        .await;
+        let send = client(&s.ca.trust())
+            .send(request(Method::GET, s.port))
+            .await;
+        let error = send.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Protocol, "{error}");
     }
 }

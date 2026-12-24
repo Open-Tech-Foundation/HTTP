@@ -33,7 +33,7 @@ HTTP client or server can use it.
 |---|---|---|
 | `otf-http-proto` | Sans-I/O state machines: header fields and dates, HTTP/1.1 (requests, responses, chunked coding), HTTP/2 (frames, HPACK, connection and streams), WebSocket framing. Later QUIC and HTTP/3 (QPACK) | nothing |
 | `otf-http-net` | Name resolution, TCP with Happy Eyeballs, proxies, TLS client and server configuration, the trust store | `tokio`, `socket2`, `rustls`, `tokio-rustls`, `aws-lc-rs`, `webpki-roots` |
-| `otf-http-client` | Connection pools, requests over HTTP/1.1 and HTTP/2, redirects, decompression, the WebSocket client | `-proto`, `-net`, `otf-compress` |
+| `otf-http-client` | Connection pools, requests over HTTP/1.1 and HTTP/2, redirects, decompression, the WebSocket client | `-proto`, `-net`, `otf-compress`, `tokio`, `bytes`, `futures-util`, `aws-lc-rs` |
 | `otf-http-server` | Server connections over HTTP/1.1 and HTTP/2, protocol choice, WebSocket upgrades | `-proto`, `-net` |
 
 - Every crate forbids `unsafe`.
@@ -128,7 +128,7 @@ The project has no defaults that reach outside the process on their own.
 | Hook or option | Called | ES-Runtime uses it for | The browser uses it for |
 |---|---|---|---|
 | **Connect check** | for each resolved address, before connecting, with the host it came from and whether it is the target's or a proxy's | the host allowlist | no private or loopback addresses from internet pages |
-| **Redirect check** | for each redirect, with the old and new request | `fetch`'s `follow`, `manual` and `error` | the HTTPS upgrade and mixed-content rules |
+| **Redirect check** | for each redirect, with the request that was redirected, the `Location` as it came and the next method; it answers with the next target, or that the redirect is returned or refused | `fetch`'s `follow`, `manual` and `error` | the HTTPS upgrade and mixed-content rules |
 | **Trust store** | at connection setup | `--tls-ca`, `--tls-crl` | the bundled roots |
 | **Proxy** | at connection setup | `--proxy`, `--no-proxy` | none, or the user's setting |
 | **Resolver** | at connection setup | system | stub, with the servers it is given |
@@ -137,23 +137,41 @@ The project has no defaults that reach outside the process on their own.
 | **Limits** | per client, server or request | [§8](#8-limits) | [§8](#8-limits) |
 | **Cancellation** | at any time | `AbortSignal` | navigation away |
 
+A request names its target as a scheme, a host, a port and a path with its query.
+The project parses no request URL and resolves no `Location`: the caller, who has
+a URL parser, does both.
+
 ## 6. Client
 
 - **Pools:** one per origin and TLS configuration. Idle connections close after
-  90 s; at most 1,024 idle per origin.
+  90 s; at most 1,024 idle per origin. The connect check is not asked again about
+  a pooled connection.
 - **HTTP/2:** one connection attempt per origin at a time; requests share it up
   to the server's stream limit.
-- **Retries:** only idempotent requests, on a fresh connection, and only when a
-  pooled connection turns out to be closed before any response byte, or an
-  HTTP/2 `GOAWAY` covers the stream (RFC 9113 §8.7).
-- **Redirects:** at most 20 by default. Moving to another origin drops
-  `Authorization`, `Cookie`, `Cookie2` and `Proxy-Authorization`; `303`, and `301`/`302` for
-  `POST`, change the method to `GET` and drop the body. The redirect check
-  decides each one.
+- **Retries:** once, and only a request whose body is not a stream: an idempotent
+  one when a pooled HTTP/1.1 connection turns out to be closed before any response
+  byte, and any when an HTTP/2 server says it did not process it (a `GOAWAY` below
+  the stream, or `REFUSED_STREAM`; RFC 9113 §8.7).
+- **Redirects:** the redirect check decides each one; without a check they are
+  returned like any response. At most 20 by default. Moving to another origin
+  drops `Authorization`, `Cookie`, `Cookie2`, `Proxy-Authorization` and
+  `WWW-Authenticate`. `303`, and `301`/`302` for `POST`, change the method to `GET`
+  (a `303` leaves `HEAD`) and drop the body with the fields that describe it. A
+  redirect that needs a streamed body again is an error.
+- **Request fields** the client writes: `Host`, the body's framing, `TE: trailers`,
+  and `Accept-Encoding` unless the request has its own. A request with a `Range`,
+  or that decodes nothing, asks for `identity`.
 - **Decompression:** `gzip` (and `x-gzip`), `deflate`, `br` and `zstd`, through
-  `otf-compress`, each with a limit on output ([§8](#8-limits)).
-- **Bodies** stream both ways; a response body is a stream of byte chunks.
-- **WebSocket client:** over HTTP/1.1, through the same connecting and proxies.
+  `otf-compress`, each with a limit on output ([§8](#8-limits)). A body that is
+  damaged, cut short or followed by other bytes is an error, and so is a second
+  `gzip` member. A body in several codings or an unknown one is passed on as it came.
+- **Bodies** stream both ways; a response body is a stream of byte chunks, with
+  its trailer section after it.
+- **WebSocket client:** over HTTP/1.1, through the same connecting and proxies. An
+  `http` proxy tunnels it even when it is not encrypted. It answers pings and
+  completes the closing handshake itself.
+- **Cancelling** is dropping: a request, a body or a WebSocket that is dropped
+  closes its HTTP/1.1 connection or resets its HTTP/2 stream, and stops an upload.
 
 ## 7. Server
 
@@ -175,15 +193,17 @@ The project has no defaults that reach outside the process on their own.
 Every limit has a default and an option. Going over one is an error with its own
 kind ([§9](#9-errors)), never a panic and never a silent cut.
 
-| Limit | Applies to |
-|---|---|
-| Header block size and field count | both |
-| Body size | both, when the caller sets one |
-| Decompressed size | client |
-| Streams per HTTP/2 connection | both |
-| Idle, connect, header and body deadlines | both |
-| WebSocket message size and buffered bytes | both |
-| Redirects | client |
+| Limit | Applies to | The client's default |
+|---|---|---|
+| Header block size and field count | both | HTTP/1.1: 408 KiB, 100 fields; HTTP/2: 16 KiB decoded |
+| Body size | both, when the caller sets one | none: bodies are streams |
+| Decompressed size | client | 1 GiB |
+| Streams per HTTP/2 connection | both | the server's limit |
+| Connect deadline | both | 30 s |
+| Idle deadline | both | 90 s |
+| Header and body deadlines | both | none; the body's is for each wait, not the whole |
+| WebSocket message size and buffered bytes | both | 64 MiB; 8 MiB is recommended |
+| Redirects | client | 20 |
 
 ## 9. Errors
 
@@ -198,7 +218,12 @@ Each crate returns its own error type, with a kind the caller can match:
 | Proxy | the proxy refused the tunnel, or its URL is not usable |
 | Protocol | malformed bytes from the peer |
 | Limit | a limit in §8 was passed |
-| Cancelled | the caller cancelled |
+| Closed | the connection ended before the response did (client) |
+| Too many redirects | one more than the request allows (client) |
+| Request | a field or target that is not one, a request body that failed (client) |
+
+Cancelling has no kind: it is dropping the operation, which leaves nothing to
+return an error to.
 
 Errors carry what failed and where (the origin, the address, the limit), never a
 credential. Callers map them to their own codes.

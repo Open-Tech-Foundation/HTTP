@@ -1,19 +1,17 @@
-//! The HTTP client's vocabulary — methods, status codes, versions and header
-//! maps — as the runtime's own types (DECISIONS D217): what crosses between
-//! [`HttpClient`](crate::client::HttpClient)'s policy and its transports,
-//! and what its callers read back.
+//! The client's vocabulary: methods, status codes, versions and header maps.
 //!
-//! The shapes follow the `http` crate's, which the client used until it, and
-//! hyper with it, left the shipped binary: the same names, the same
-//! validation, the same `Display`. Validation is `es-runtime-http`'s
-//! [`fields`](es_runtime_http::fields) — one rule for what a name or value may
-//! hold, shared with both protocol codecs.
+//! The names, the validation and the `Display` follow the `http` crate's.
+//! Validation is [`otf_http_proto::fields`]: one rule for what a name or value
+//! may hold, shared with both protocols' code.
+
+// Moved code (D11): each index was found by a search or is below a length.
+#![allow(clippy::indexing_slicing)]
 
 use std::borrow::Cow;
 use std::fmt;
 
 use bytes::Bytes;
-use es_runtime_http::fields::{is_field_value, is_token};
+use otf_http_proto::fields::{is_field_value, is_token};
 
 /// A request method: a token, case-sensitive (RFC 9110 §9.1).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -43,11 +41,10 @@ impl Method {
     ///
     /// When `bytes` is not a token.
     pub fn from_bytes(bytes: &[u8]) -> Result<Method, InvalidHttp> {
-        if !is_token(bytes) {
-            return Err(InvalidHttp("a method must be a token"));
+        match std::str::from_utf8(bytes) {
+            Ok(text) if is_token(bytes) => Ok(Method(Cow::Owned(text.to_owned()))),
+            _ => Err(InvalidHttp("a method must be a token")),
         }
-        let text = std::str::from_utf8(bytes).expect("a token is ASCII");
-        Ok(Method(Cow::Owned(text.to_owned())))
     }
 
     /// The method as written.
@@ -228,11 +225,10 @@ impl HeaderName {
     ///
     /// When `bytes` is not a token.
     pub fn from_bytes(bytes: &[u8]) -> Result<HeaderName, InvalidHttp> {
-        if !is_token(bytes) {
-            return Err(InvalidHttp("a field name must be a token"));
+        match std::str::from_utf8(bytes) {
+            Ok(text) if is_token(bytes) => Ok(HeaderName(Cow::Owned(text.to_ascii_lowercase()))),
+            _ => Err(InvalidHttp("a field name must be a token")),
         }
-        let text = std::str::from_utf8(bytes).expect("a token is ASCII");
-        Ok(HeaderName(Cow::Owned(text.to_ascii_lowercase())))
     }
 
     /// A name known at compile time. It must be a lowercase token; this is
@@ -349,14 +345,10 @@ impl HeaderValue {
     ///
     /// When it holds obs-text (bytes from 0x80), which has no one reading.
     pub fn to_str(&self) -> Result<&str, InvalidHttp> {
-        if self
-            .0
-            .iter()
-            .all(|&b| b == b'\t' || (0x20..0x7f).contains(&b))
-        {
-            Ok(std::str::from_utf8(&self.0).expect("ASCII"))
-        } else {
-            Err(InvalidHttp("a field value that is not visible ASCII"))
+        let visible = |&b: &u8| b == b'\t' || (0x20..0x7f).contains(&b);
+        match std::str::from_utf8(&self.0) {
+            Ok(text) if self.0.iter().all(visible) => Ok(text),
+            _ => Err(InvalidHttp("a field value that is not visible ASCII")),
         }
     }
 

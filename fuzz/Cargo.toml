@@ -14,6 +14,9 @@ cargo-fuzz = true
 [dependencies]
 # Dev-only fuzzing runtime, never shipped.
 libfuzzer-sys = "0.4"
+# Writes the coded bodies the decoder is tried on.
+otf-compress = { version = "0.3", features = ["brotli-encode"] }
+otf-http-client = { path = "../crates/otf-http-client" }
 otf-http-net = { path = "../crates/otf-http-net" }
 otf-http-proto = { path = "../crates/otf-http-proto" }
 
@@ -79,6 +82,13 @@ bench = false
 [[bin]]
 name = "proxy_connect"
 path = "fuzz_targets/proxy_connect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
 test = false
 doc = false
 bench = false

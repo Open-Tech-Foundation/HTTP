@@ -94,7 +94,8 @@ corpora and conformance scripts. Behaviour changes only through an entry here.
 - **`git bisect`.** Imported commits hold ES-Runtime's files as they were and do
   not build here, nor does the merge that brings them in. Skip them:
   `git bisect skip 4577c32..d31a984` (M1: the 15 imported commits and their merge)
-  and `git bisect skip 8467f64..6222bd1` (M2: 14 and their merge).
+  `git bisect skip 8467f64..6222bd1` (M2: 14 and their merge) and
+  `git bisect skip 40f7595..555908a` (M3: 21 and their merge).
 
 *Rejected:* copying the files as a fresh start.
 
@@ -171,6 +172,71 @@ it came from in these ways.
   `TrustSource`, and the date checks on loading), the Windows name servers, and
   the reader that describes a peer's certificate the way Node does.
 
+## D17: What otf-http-client depends on
+2026-12-25. Beside our own crates and `otf-compress` (D9): `tokio`; `bytes`, which
+tokio brings; `aws-lc-rs` (D6), for WebSocket's keys, masks and SHA-1; and
+`futures-util` without its default features, for body streams and for waiting on
+many uploads in one task. That one brings three small crates.
+- **No `url`: the caller resolves.** A request's target comes already split, and
+  the redirect check is given the `Location` as it came and returns the next
+  target. Only the caller's own URL parser is ever involved, so no two parsers
+  can disagree about where a redirect goes.
+- **No tokio macros in what ships.** `tokio::select!` brings procedural macro
+  crates, so tasks that wait on several things poll them by hand.
+
+*Rejected:* `url`, which adds 33 crates, mostly Unicode tables; a small URL parser
+of our own, which could read odd input differently from the caller's; doing
+without `futures-util`, which meant rewriting working HTTP/2 upload code; the
+`sha1`, `getrandom`, `base64`, `async-compression` and `tracing` crates ES-Runtime
+has.
+
+## D18: What changed in the code moved for otf-http-client
+2026-12-25. Beyond D14 to D17, the client differs from the ES-Runtime modules it
+came from in these ways.
+
+Policy, now the caller's:
+- **Redirects** are followed only by a check's word. ES-Runtime's host allowlist
+  becomes that check and the connect check; neither is asked about a pooled
+  connection, so a caller that forbids hosts checks each target before sending.
+- **No `User-Agent`** is added. Fragments, credentials in URLs and `Location`
+  resolving stay with the caller (D17).
+- **WebSocket** takes any extra request fields but the handshake's own.
+
+Decoding, through `otf-compress`:
+- **Zstandard** is offered and decoded: `gzip, deflate, br, zstd` where it was
+  `gzip, br, deflate`. The caller picks codings one by one.
+- **A decoded body stops at 1 GiB** unless the request says otherwise. There was no
+  limit. Bodies are streamed, so this bounds a bomb's cost and not memory.
+- **Bytes after the end** of a `gzip` or `deflate` body are an error.
+- **Bodies are decoded in small slices,** since a decoder returns all that its
+  input expands to. That bounds one step to about 256 KiB for `gzip` and
+  `deflate`, 2 MiB for `zstd` and some tens of MiB for `br`.
+
+Connections:
+- **Idle connections close** at 90 s. They were only dropped when next looked for.
+- **Dropping** a request or its response stops a streamed HTTP/1.1 upload and
+  closes the connection. The upload used to run on.
+- **A failing upload** fails the HTTP/1.1 request at once, with the caller's error
+  as the source. It could wait for an answer that never came.
+- **A stall is fixed:** an HTTP/1.1 body with more than 64 KiB already read could
+  wait for bytes that were not coming.
+- **Deadlines** for the response's head and for each wait on its body can be set.
+- **HTTP/2 violations** by the server are Protocol errors, not closed connections.
+
+WebSocket:
+- **A send past the queue's bound** is refused with a Limit error, as well as
+  closing the connection (1013). That now also works while a write is stuck.
+- **A violation** by the peer reaches the receiver as an error; it looked like a
+  connection that vanished.
+- **A close frame** to a peer that has stopped reading is given up after 5 s.
+- **Close codes and reasons** that must not be sent are refused.
+
+Left in ES-Runtime: URL and `Location` parsing with its tests, and the server's
+WebSocket handshake, which M4 moves.
+
+*Rejected:* 128 MiB for the decoded limit, ES-Runtime's request body default, which
+ordinary downloads pass; no default, against SPEC §8.
+
 ---
 
 ## Proposed
@@ -191,3 +257,9 @@ and by whom?
 ## Q3: HTTP/3 order
 HTTP/3 is planned for both users. Does it come before or after the browser's
 first release?
+
+## Q4: Where the WebSocket connection lives
+A WebSocket after its handshake is the same on both sides but for masking, and
+`otf-http-client` has the code for both roles. `otf-http-server` needs it in M4, and
+neither crate depends on the other (SPEC §2). Does it move down into `otf-http-net`,
+or into a fifth crate, or does the server get its own copy?

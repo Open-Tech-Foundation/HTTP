@@ -1,360 +1,505 @@
-//! The outbound HTTP client (DECISIONS.md D198): every HTTP request either
-//! binary makes — `fetch`, the telemetry exporter, `upgrade`, `esdev create`'s
-//! registry lookups — goes through [`HttpClient`].
-//!
-//! The policy is here; `select` picks the connection a request goes on, and
-//! `h1` and `h2` carry it — ES-Runtime's own (D217, D218), as are the types
-//! between them ([`types`]) — and DNS, TCP and Happy Eyeballs are
-//! `tcp_connect`. HTTP/3 will be one more module beside `h1` and `h2`.
-//! TLS is tokio-rustls over the process trust store (D197).
-//! What is written here is what a client decides rather than parses: which
-//! redirects to follow and what to strip on the way, which content-codings to
-//! decode, and how long a connection may take.
+//! The client: what it decides rather than parses. Which redirects to follow is
+//! the caller's choice; what to strip on the way, which content codings to
+//! decode and how long a connection may take are here. [`crate::select`] picks
+//! the connection a request goes on, and [`crate::h1`] and [`crate::h2`] carry
+//! it.
 
-pub(crate) mod h1;
-pub(crate) mod h2;
-pub(crate) mod select;
-pub mod types;
-
-use es_runtime_providers::TlsFacts;
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use es_runtime_common::ErrorCode;
-use es_runtime_providers::{ByteStream, ProviderError};
-use futures_util::{Stream, StreamExt, TryStreamExt};
+use futures_util::{Stream, StreamExt};
+use otf_http_net::rustls::ClientConfig;
+use otf_http_net::{Connector, Proxies, TlsFacts};
+use tokio::sync::oneshot;
+use tokio::time::Sleep;
 
-pub use crate::client::types::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header,
+use crate::conn::{Dialer, connector};
+use crate::decode::{Codings, Decoded, MAX_DECODED};
+use crate::error::BoxError;
+use crate::select::{Answer, Exchange, Frame, Pool, ResponseStream, send};
+use crate::ws::{WebSocket, WebSocketRequest};
+use crate::{
+    Error, ErrorKind, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Target, Version,
+    header,
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
-use tokio_rustls::rustls::pki_types::ServerName;
-use url::Url;
 
-use crate::client::select::{Exchange, Frame, Origin, Pool, Response, ResponseStream};
-use crate::proxy::{BoxWire, Proxies, ProxyError};
-use crate::{HostAllowlist, TrustStore};
-
-/// The Fetch specification's redirect cap ("request's redirect count" is
-/// compared against 20 in HTTP-redirect fetch).
+/// The most redirects a request follows unless it says otherwise: the Fetch
+/// standard's 20.
 pub const MAX_REDIRECTS: usize = 20;
 
-/// The default `User-Agent`, matching `navigator.userAgent` so a server sees
-/// the identity the guest reports. A request that sets its own overrides it.
-pub const USER_AGENT: &str = concat!("ES-Runtime/", env!("CARGO_PKG_VERSION"));
-
-/// How long establishing a connection — DNS, TCP and TLS together — may take
-/// before it fails with `ERR_TIMED_OUT`.
-///
-/// Only the connect phase is bounded. Fetch defines no timeout, and a response
-/// body may be long-lived by design (server-sent events, a log tail, a large
-/// download); bounding the whole operation is the caller's call, through
-/// `AbortSignal.timeout`. Waiting forever on a peer that never completes a
-/// handshake is never anyone's intent.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// TCP keepalive on pooled connections, so a peer that vanished without a FIN
-/// is noticed instead of leaving a dead socket to be handed to a later request.
-const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
-
-/// The most a decoder hands over at once, so a highly compressible body is
-/// expanded a bounded piece at a time rather than all at once.
-const DECODED_CHUNK: usize = 64 * 1024;
-
-/// What a request carries, before the client adds its own headers.
-pub enum Body {
-    /// No body.
-    Empty,
-    /// A buffered body: sent with `Content-Length`, and resent when a `307` or
-    /// `308` asks for it.
-    Bytes(Bytes),
-    /// A streamed body: sent chunked, and never resent — a redirect that would
-    /// need it again is an error.
-    Stream(ByteStream),
+/// What a [`Client`] allows, beside what each [`Request`] says for itself.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// How long a connection may take: resolving, TCP, the proxy and TLS
+    /// together. 30 s by default. The [`Connector`]'s own deadline applies too.
+    pub connect: Duration,
+    /// How long the server may take to answer: from the request being sent, its
+    /// body included, to the response's head. No limit by default; dropping the
+    /// future is another way to have one.
+    pub head: Option<Duration>,
+    /// How long the response's body may go without a byte while it is being
+    /// read. No limit by default, since a body may be long-lived on purpose.
+    pub body: Option<Duration>,
+    /// How long a connection is kept with no request on it: 90 s by default.
+    pub idle: Duration,
+    /// The most idle HTTP/1.1 connections kept per origin: 1,024 by default. A
+    /// number below what the program reaches throws away connections a moment
+    /// before the next requests want them.
+    pub idle_per_origin: usize,
+    /// The size of an HTTP/1.1 response's head, and how many fields it has.
+    pub h1: otf_http_proto::h1::Limits,
+    /// What an HTTP/2 server is allowed: header sizes and receive windows.
+    pub h2: otf_http_proto::h2::conn::Config,
 }
 
-/// Whether redirects are followed or handed back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Redirects {
-    /// Followed, up to [`MAX_REDIRECTS`].
-    Follow,
-    /// The redirect response is returned unfollowed.
-    Manual,
-}
-
-/// One request through [`HttpClient::send`].
-pub struct Outbound {
-    /// The request method.
-    pub method: Method,
-    /// The absolute `http:` or `https:` URL.
-    pub url: Url,
-    /// Header name/value pairs, in order. Repeated names are all sent.
-    pub headers: Vec<(String, String)>,
-    /// The request body.
-    pub body: Body,
-    /// Whether redirects are followed.
-    pub redirects: Redirects,
-    /// Checked for the request and for every redirect hop before it is sent.
-    pub allow: Option<Arc<HostAllowlist>>,
-    /// Whether a content-coded response body is decoded (D210). `false` asks
-    /// for the identity coding unless the request names its own, and returns
-    /// the body and its headers as the server sent them.
-    pub decompress: bool,
-}
-
-impl Outbound {
-    /// A `GET` of `url` that follows redirects.
-    pub fn get(url: Url) -> Self {
-        Outbound {
-            method: Method::GET,
-            url,
-            headers: Vec::new(),
-            body: Body::Empty,
-            redirects: Redirects::Follow,
-            allow: None,
-            decompress: true,
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            connect: Duration::from_secs(30),
+            head: None,
+            body: None,
+            idle: Duration::from_secs(90),
+            idle_per_origin: 1024,
+            h1: otf_http_proto::h1::Limits::default(),
+            h2: otf_http_proto::h2::conn::Config::default(),
         }
     }
 }
 
+/// A streamed request body. An error abandons the request, which then fails
+/// with that error as its [source](std::error::Error::source).
+pub type BodyStream = Pin<Box<dyn Stream<Item = Result<Bytes, BoxError>> + Send>>;
+
+/// What a request carries.
+#[derive(Default)]
+pub enum Body {
+    /// No body.
+    #[default]
+    Empty,
+    /// A buffered body: sent with `Content-Length`, and resent when a `307` or
+    /// `308` asks for it.
+    Bytes(Bytes),
+    /// A streamed body: sent chunked on HTTP/1.1, and never resent. A redirect
+    /// that would need it again is an error.
+    Stream(BodyStream),
+}
+
+/// A redirect the server asks for, as the caller's check sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct Redirect<'a> {
+    /// `301`, `302`, `303`, `307` or `308`.
+    pub status: StatusCode,
+    /// Where the redirected request went.
+    pub from: &'a Target,
+    /// Its method.
+    pub from_method: &'a Method,
+    /// The `Location` as the server sent it, to be resolved against the URL of
+    /// the redirected request.
+    pub location: &'a HeaderValue,
+    /// The method the next request would have: `GET` after a `303`, and after a
+    /// `301` or `302` for a `POST`.
+    pub method: &'a Method,
+    /// How many redirects this request has already followed.
+    pub followed: usize,
+}
+
+/// What to do about a [`Redirect`].
+#[derive(Debug, Clone)]
+pub enum Decision {
+    /// Follow it to this target.
+    Follow(Target),
+    /// Do not follow it: the redirect response is the answer.
+    Return,
+    /// Fail the request with [`ErrorKind::Denied`] and this message.
+    Refuse(String),
+}
+
+/// The caller's check on redirects.
+pub type RedirectCheck = Arc<dyn Fn(&Redirect<'_>) -> Decision + Send + Sync>;
+
+/// One request.
+pub struct Request {
+    /// The method.
+    pub method: Method,
+    /// Where it goes.
+    pub target: Target,
+    /// Its header fields, in order. The client adds `Accept-Encoding` unless it
+    /// is here, sets `TE: trailers`, and writes `Host` and the body's framing
+    /// itself. It adds no `User-Agent`.
+    pub headers: HeaderMap,
+    /// Its body.
+    pub body: Body,
+    /// Asked about every redirect. Without one, a redirect is returned like any
+    /// other response.
+    pub redirects: Option<RedirectCheck>,
+    /// The most redirects followed: [`MAX_REDIRECTS`] by default.
+    pub max_redirects: usize,
+    /// The content codings offered and decoded: all of them by default.
+    pub codings: Codings,
+    /// The most bytes a decoded body may come to: [`MAX_DECODED`] by default.
+    pub max_decoded: usize,
+}
+
+impl Request {
+    /// A request with no headers and no body, whose redirects are returned.
+    #[must_use]
+    pub fn new(method: Method, target: Target) -> Self {
+        Request {
+            method,
+            target,
+            headers: HeaderMap::new(),
+            body: Body::Empty,
+            redirects: None,
+            max_redirects: MAX_REDIRECTS,
+            codings: Codings::ALL,
+            max_decoded: MAX_DECODED,
+        }
+    }
+
+    /// Asks `check` about every redirect.
+    #[must_use]
+    pub fn with_redirects(
+        mut self,
+        check: impl Fn(&Redirect<'_>) -> Decision + Send + Sync + 'static,
+    ) -> Self {
+        self.redirects = Some(Arc::new(check));
+        self
+    }
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Request({} {})", self.method, self.target)
+    }
+}
+
 /// A response, headers in hand and the body still to come.
-pub struct Inbound {
-    /// The response status.
+#[derive(Debug)]
+pub struct Response {
+    /// The status.
     pub status: StatusCode,
     /// The HTTP version the response arrived over.
     pub version: Version,
-    /// The URL this response came from, after any redirects, fragment kept
-    /// as Fetch's response URL list does not (the caller decides).
-    pub url: Url,
-    /// Whether at least one redirect was followed.
-    pub redirected: bool,
-    /// The response headers, minus `Content-Encoding` and `Content-Length`
-    /// when the body was decoded.
+    /// Where it came from, after any redirects.
+    pub target: Target,
+    /// How many redirects were followed.
+    pub redirects: usize,
+    /// The header fields, minus `Content-Encoding` and `Content-Length` when
+    /// the body is decoded.
     pub headers: HeaderMap,
-    /// The body, decoded when its coding is one this client implements.
-    pub body: ByteStream,
-    /// Resolves to the trailer block once the body has ended — empty when
-    /// there was none, or when the body was dropped unread.
-    pub trailers: tokio::sync::oneshot::Receiver<Vec<(String, String)>>,
+    /// The body, decoded when its coding is one the request offered.
+    pub body: ResponseBody,
     /// What the TLS handshake of the connection that carried this response
-    /// agreed (D281); `None` over cleartext.
+    /// agreed; `None` over cleartext.
     pub tls: Option<Arc<TlsFacts>>,
 }
 
-impl Inbound {
+/// A response's body: a stream of byte chunks. Dropping it before its end
+/// closes its HTTP/1.1 connection, or resets its HTTP/2 stream.
+pub struct ResponseBody {
+    data: Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>>,
+    trailers: Option<oneshot::Receiver<HeaderMap>>,
+}
+
+impl std::fmt::Debug for ResponseBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResponseBody")
+    }
+}
+
+impl Stream for ResponseBody {
+    type Item = Result<Bytes, Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.data.as_mut().poll_next(cx)
+    }
+}
+
+impl ResponseBody {
+    /// The next chunk, or `None` at the end.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Closed`], [`ErrorKind::Protocol`] or [`ErrorKind::Limit`].
+    pub async fn chunk(&mut self) -> Option<Result<Bytes, Error>> {
+        self.data.next().await
+    }
+
     /// The whole body, refusing one longer than `limit` bytes.
-    pub async fn bytes(mut self, limit: usize) -> Result<Vec<u8>, ProviderError> {
+    ///
+    /// # Errors
+    /// What [`chunk`](Self::chunk) fails with, and [`ErrorKind::Limit`].
+    pub async fn bytes(mut self, limit: usize) -> Result<Vec<u8>, Error> {
         let mut all = Vec::new();
-        while let Some(chunk) = self.body.next().await {
+        while let Some(chunk) = self.chunk().await {
             let chunk = chunk?;
-            if all.len() + chunk.len() > limit {
-                return Err(ProviderError::Other(format!(
-                    "the response is larger than {limit} bytes"
-                )));
+            if chunk.len() > limit - all.len() {
+                return Err(Error::new(
+                    ErrorKind::Limit,
+                    format!("the response is larger than {limit} bytes"),
+                ));
             }
             all.extend_from_slice(&chunk);
         }
         Ok(all)
     }
+
+    /// The trailer section, which resolves once the body has been read to its
+    /// end. Take it before reading; a second call gives an empty one.
+    pub fn trailers(&mut self) -> Trailers {
+        Trailers(self.trailers.take())
+    }
 }
 
-/// The outbound HTTP client. Cheap to clone: the pool is shared.
+/// A response's trailer section, to come: empty when there was none, or when
+/// the body was dropped unread.
+#[derive(Debug)]
+pub struct Trailers(Option<oneshot::Receiver<HeaderMap>>);
+
+impl Future for Trailers {
+    type Output = HeaderMap;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<HeaderMap> {
+        match &mut self.0 {
+            Some(rx) => Pin::new(rx).poll(cx).map(Result::unwrap_or_default),
+            None => Poll::Ready(HeaderMap::new()),
+        }
+    }
+}
+
+/// The HTTP client. Cheap to clone: the pool is shared.
+///
+/// Every request on one client uses one TLS configuration, so a connection that
+/// presented a client certificate is never reused for a request that did not
+/// ask for one: that request is another client's.
 #[derive(Clone)]
-pub struct HttpClient {
-    connector: Connector,
+pub struct Client {
+    dialer: Dialer,
     pool: Pool,
-    /// What [`with_proxy`](Self::with_proxy) rebuilds the pool from.
-    config: Arc<tokio_rustls::rustls::ClientConfig>,
-    proxy_tls: TlsConnector,
-    timeout: Duration,
-    /// The outbound proxy (D205), consulted per target.
-    proxies: Option<Arc<Proxies>>,
 }
 
-impl std::fmt::Debug for HttpClient {
+impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("HttpClient")
+        f.write_str("Client")
     }
 }
 
-impl HttpClient {
-    /// A client verifying HTTPS servers against `trust`.
-    pub fn new(trust: &TrustStore) -> Self {
-        Self::with_connect_timeout(trust, CONNECT_TIMEOUT)
-    }
-
-    /// A client for requests that bring their own TLS material (D201):
-    /// `ca` trusted in addition to `trust`, and `identity` presented. Its pool
-    /// is its own, so a connection that presented a client certificate is
-    /// never reused for a request that did not ask for one.
-    pub fn with_tls(
-        trust: &TrustStore,
-        ca: &[u8],
-        identity: &es_runtime_providers::ClientIdentity,
-    ) -> Result<Self, ProviderError> {
-        let config = trust.client_config_for(ca, identity, &["h2", "http/1.1"])?;
-        Ok(Self::from_config(
-            Arc::new(config),
-            proxy_tls(trust),
-            CONNECT_TIMEOUT,
-            None,
-        ))
-    }
-
-    /// As [`new`](Self::new), with a different connect deadline.
-    pub fn with_connect_timeout(trust: &TrustStore, timeout: Duration) -> Self {
-        Self::from_config(
-            Arc::new(trust.client_config(&["h2", "http/1.1"])),
-            proxy_tls(trust),
-            timeout,
-            None,
-        )
-    }
-
-    /// This client, sending through `proxies` (D205): a `http:` target is
-    /// forwarded to the proxy, an `https:` one tunnelled with `CONNECT`. A
-    /// fresh pool, since a pooled connection is direct or proxied for good.
+impl Client {
+    /// A client that connects through `connector` and verifies HTTPS servers
+    /// with `tls`, as [`TrustStore`](otf_http_net::TrustStore) makes it. The
+    /// ALPN protocols in `tls` are replaced: the client offers those it speaks.
     #[must_use]
-    pub fn with_proxy(self, proxies: Option<Arc<Proxies>>) -> Self {
-        Self::from_config(self.config, self.proxy_tls, self.timeout, proxies)
-    }
-
-    fn from_config(
-        config: Arc<tokio_rustls::rustls::ClientConfig>,
-        proxy_tls: TlsConnector,
-        timeout: Duration,
-        proxies: Option<Arc<Proxies>>,
-    ) -> Self {
-        let tls = TlsConnector::from(config.clone());
-        let connector = Connector {
-            tls,
-            timeout,
-            proxies: proxies.clone(),
-            proxy_tls: proxy_tls.clone(),
-        };
-        HttpClient {
-            connector,
-            pool: Pool::default(),
-            config,
-            proxy_tls,
-            timeout,
-            proxies,
+    pub fn new(connector: Connector, tls: ClientConfig) -> Self {
+        let limits = Limits::default();
+        Client {
+            dialer: Dialer {
+                connector,
+                websocket_tls: self::connector(tls.clone(), &[]),
+                tls: self::connector(tls, &["h2", "http/1.1"]),
+                proxies: None,
+                timeout: limits.connect,
+            },
+            pool: Pool::new(Arc::new(limits)),
         }
     }
 
-    /// The `Proxy-Authorization` a forwarded request to `url` carries: set
-    /// when `url` is `http:`, goes through a proxy, and the proxy URL had
-    /// credentials. A tunnelled request carries it on the `CONNECT` instead.
-    fn forward_authorization(&self, url: &Url) -> Option<HeaderValue> {
-        let proxies = self.proxies.as_ref()?;
-        if url.scheme() != "http" {
-            return None;
-        }
-        let port = url.port_or_known_default()?;
-        let server = proxies.for_target("http", url.host_str()?, port)?;
-        server.authorization()?.parse::<HeaderValue>().ok()
+    /// This client with other limits, and a pool of its own.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.dialer.timeout = limits.connect;
+        self.pool = Pool::new(Arc::new(limits));
+        self
     }
 
-    /// Sends `request`, following redirects as it asks, and resolves once the
-    /// final response's headers arrive.
-    pub async fn send(&self, request: Outbound) -> Result<Inbound, ProviderError> {
-        let Outbound {
+    /// This client sending through `proxies`: an `http:` target is forwarded to
+    /// its proxy, anything else tunnelled with `CONNECT`. An `https://` proxy is
+    /// verified with `tls`. The pool is a new one, since a pooled connection is
+    /// direct or proxied for good.
+    #[must_use]
+    pub fn with_proxies(mut self, proxies: Proxies, tls: ClientConfig) -> Self {
+        self.dialer.proxies = Some(Arc::new((proxies, connector(tls, &[]))));
+        self.pool = Pool::new(self.pool.limits);
+        self
+    }
+
+    /// Sends `request`, following the redirects its check allows, and returns
+    /// once the last response's head has arrived. A request may go on a
+    /// connection made for an earlier one, about which the connect check is not
+    /// asked again.
+    ///
+    /// # Errors
+    /// Any [`ErrorKind`].
+    pub async fn send(&self, request: Request) -> Result<Response, Error> {
+        let Request {
             mut method,
-            mut url,
-            headers,
-            body,
+            mut target,
+            mut headers,
+            mut body,
             redirects,
-            allow,
-            decompress,
+            max_redirects,
+            codings,
+            max_decoded,
         } = request;
-        let mut headers = header_map(&headers)?;
-        let mut body = body;
-        let mut hops = 0usize;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(ProviderError::Other(format!(
-                "a {}: URL cannot be fetched over HTTP",
-                url.scheme()
-            )));
-        }
+        let mut followed = 0usize;
         loop {
-            if let Some(allow) = &allow {
-                let action = if hops == 0 { "fetch" } else { "fetch redirect" };
-                allow.check_url(&url, action)?;
-            }
             let (this_body, resend) = match body {
-                Body::Empty => (Body::Empty, Body::Empty),
-                Body::Bytes(bytes) => (Body::Bytes(bytes.clone()), Body::Bytes(bytes)),
-                Body::Stream(stream) => (Body::Stream(stream), Body::Empty),
+                Body::Empty => (Body::Empty, Some(Body::Empty)),
+                Body::Bytes(bytes) => (Body::Bytes(bytes.clone()), Some(Body::Bytes(bytes))),
+                Body::Stream(stream) => (Body::Stream(stream), None),
             };
-            let streamed = matches!(this_body, Body::Stream(_));
-            // Per hop: a redirect may move between a proxied and a direct
-            // target, or between schemes.
-            let hop_headers = match self.forward_authorization(&url) {
-                Some(auth) => {
-                    let mut with = headers.clone();
-                    with.insert(header::PROXY_AUTHORIZATION, auth);
-                    std::borrow::Cow::Owned(with)
-                }
-                None => std::borrow::Cow::Borrowed(&headers),
-            };
-            let response = self
-                .exchange(
-                    &method,
-                    &url,
-                    request_headers(&hop_headers, decompress),
-                    this_body,
-                )
+            let answer = self
+                .exchange(&method, &target, &headers, codings, this_body)
                 .await?;
-            let status = response.status;
-            let location = response.headers.get(header::LOCATION).cloned();
-            let follow = redirects == Redirects::Follow && is_redirect(status);
-            let Some(location) = location.filter(|_| follow) else {
-                return Ok(inbound(&method, url, hops > 0, response, decompress));
+            let status = answer.status;
+            let asked = redirects
+                .as_ref()
+                .filter(|_| is_redirect(status))
+                .zip(answer.headers.get(header::LOCATION));
+            let Some((check, location)) = asked else {
+                let limits = &self.pool.limits;
+                return Ok(response(
+                    &method,
+                    target,
+                    followed,
+                    answer,
+                    codings,
+                    max_decoded,
+                    limits,
+                ));
             };
-            if hops == MAX_REDIRECTS {
-                return Err(ProviderError::Coded {
-                    code: ErrorCode::TooManyRedirects,
-                    message: format!("too many redirects (more than {MAX_REDIRECTS})"),
-                });
+            if followed == max_redirects {
+                return Err(Error::new(
+                    ErrorKind::TooManyRedirects,
+                    format!("too many redirects (more than {max_redirects})"),
+                ));
             }
-            let next = next_url(&url, &location)?;
             // Fetch, HTTP-redirect fetch step 12: a 303 becomes GET (HEAD
             // stays HEAD), and so does a 301 or 302 for a POST.
             let to_get = (status == StatusCode::SEE_OTHER && method != Method::HEAD)
                 || (matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND)
                     && method == Method::POST);
+            let next_method = if to_get { Method::GET } else { method.clone() };
+            let next = match check(&Redirect {
+                status,
+                from: &target,
+                from_method: &method,
+                location,
+                method: &next_method,
+                followed,
+            }) {
+                Decision::Follow(next) => next,
+                Decision::Return => {
+                    let limits = &self.pool.limits;
+                    return Ok(response(
+                        &method,
+                        target,
+                        followed,
+                        answer,
+                        codings,
+                        max_decoded,
+                        limits,
+                    ));
+                }
+                Decision::Refuse(why) => return Err(Error::new(ErrorKind::Denied, why)),
+            };
             if to_get {
-                method = Method::GET;
                 body = Body::Empty;
                 for name in REQUEST_BODY_HEADERS {
                     headers.remove(name);
                 }
-            } else if streamed {
+            } else if let Some(resend) = resend {
+                body = resend;
+            } else {
                 // Step 11: a body that was streamed is gone, and resending an
                 // empty one in its place would be a different request.
-                return Err(ProviderError::Other(
+                return Err(Error::new(
+                    ErrorKind::Request,
                     "a redirect asked for the request body again, and a streamed body \
-                     cannot be sent twice"
-                        .to_string(),
+                     cannot be sent twice",
                 ));
-            } else {
-                body = resend;
             }
-            if !same_origin(&url, &next) {
+            if !target.same_origin(&next) {
                 for name in CROSS_ORIGIN_HEADERS {
                     headers.remove(name);
                 }
             }
-            drop(response);
-            url = next;
-            hops += 1;
+            method = next_method;
+            target = next;
+            followed += 1;
         }
+    }
+
+    /// Opens a WebSocket: a connection of its own, through a tunnel when a proxy
+    /// applies, and the opening handshake over HTTP/1.1.
+    ///
+    /// # Errors
+    /// What connecting fails with, and [`ErrorKind::Protocol`] when the server
+    /// does not answer with the handshake RFC 6455 §4.1 requires.
+    pub async fn websocket(&self, request: WebSocketRequest) -> Result<WebSocket, Error> {
+        let conn = self
+            .dialer
+            .connect_websocket(&request.target.origin)
+            .await?;
+        let tls = conn.tls();
+        let wire: otf_http_net::BoxWire = Box::new(conn);
+        let opening = WebSocket::connect(wire, request);
+        let opened = match self.pool.limits.head {
+            Some(wait) => tokio::time::timeout(wait, opening)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Error::new(
+                        ErrorKind::Limit,
+                        format!("no answer to the WebSocket handshake within {wait:?}"),
+                    )
+                    .with_io(std::io::ErrorKind::TimedOut))
+                }),
+            None => opening.await,
+        };
+        Ok(opened?.with_tls(tls))
+    }
+
+    /// One request to `target`'s origin, on a pooled or new connection.
+    async fn exchange(
+        &self,
+        method: &Method,
+        target: &Target,
+        headers: &HeaderMap,
+        codings: Codings,
+        body: Body,
+    ) -> Result<Answer, Error> {
+        let origin = &target.origin;
+        let mut headers = request_headers(headers, codings);
+        // Per hop: a redirect may move between a proxied and a direct target.
+        let forwarding = self.dialer.forwarding(origin);
+        let form = if let Some(server) = forwarding {
+            // Credentials for the proxy go here on a forwarded request, and on
+            // the `CONNECT` of a tunnelled one.
+            if let Some(authorization) = server.authorization() {
+                let value = HeaderValue::from_bytes(authorization.as_bytes())
+                    .map_err(|e| Error::new(ErrorKind::Proxy, e.to_string()))?;
+                headers.insert(header::PROXY_AUTHORIZATION, value);
+            }
+            // The proxy is sent the absolute form.
+            Cow::Owned(target.absolute())
+        } else {
+            Cow::Borrowed(target.path())
+        };
+        send(
+            &self.pool,
+            origin,
+            Exchange {
+                method,
+                target: &form,
+                host: &target.authority(),
+                headers: &headers,
+            },
+            body,
+            || self.dialer.connect(origin),
+        )
+        .await
     }
 }
 
@@ -377,82 +522,6 @@ const CROSS_ORIGIN_HEADERS: [HeaderName; 5] = [
     header::WWW_AUTHENTICATE,
 ];
 
-impl HttpClient {
-    /// One request to `url`'s origin, on a pooled or new connection.
-    async fn exchange(
-        &self,
-        method: &Method,
-        url: &Url,
-        headers: HeaderMap,
-        body: Body,
-    ) -> Result<Response, ProviderError> {
-        let secure = url.scheme() == "https";
-        let host = url
-            .host_str()
-            .ok_or_else(|| ProviderError::Other("the URL has no host".to_string()))?;
-        let port = url
-            .port_or_known_default()
-            .unwrap_or(if secure { 443 } else { 80 });
-        let bare_host = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        // A plain `http:` request through a proxy is forwarded: the proxy is
-        // sent the absolute URL. Anything else is sent in origin form.
-        let forwarded = !secure
-            && self
-                .proxies
-                .as_ref()
-                .is_some_and(|p| p.for_target("http", &bare_host, port).is_some());
-        let mut target_url = url.clone();
-        target_url.set_fragment(None);
-        let origin_form = match target_url.query() {
-            Some(q) => format!("{}?{q}", target_url.path()),
-            None => target_url.path().to_string(),
-        };
-        let target = if forwarded {
-            target_url.as_str().to_string()
-        } else {
-            origin_form
-        };
-        let authority = match url.port() {
-            Some(p) => format!("{host}:{p}"),
-            None => host.to_string(),
-        };
-        let origin = Origin {
-            secure,
-            host: bare_host.clone(),
-            port,
-        };
-        let connector = self.connector.clone();
-        crate::client::select::send(
-            &self.pool,
-            &origin,
-            Exchange {
-                method,
-                target: &target,
-                host: &authority,
-                headers: &headers,
-            },
-            body,
-            || {
-                let connector = connector.clone();
-                let host = bare_host.clone();
-                async move {
-                    connector
-                        .connect(secure, host, port)
-                        .await
-                        .map_err(|e| ProviderError::Coded {
-                            code: e.code,
-                            message: format!("request failed: {}", e.message),
-                        })
-                }
-            },
-        )
-        .await
-    }
-}
-
 fn is_redirect(status: StatusCode) -> bool {
     matches!(
         status,
@@ -464,52 +533,9 @@ fn is_redirect(status: StatusCode) -> bool {
     )
 }
 
-fn same_origin(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
-}
-
-/// The URL a `Location` names, resolved against the current one.
-fn next_url(current: &Url, location: &HeaderValue) -> Result<Url, ProviderError> {
-    let invalid = || ProviderError::Coded {
-        code: ErrorCode::Protocol,
-        message: "a redirect's Location is not a valid URL".to_string(),
-    };
-    let location = location.to_str().map_err(|_| invalid())?;
-    let mut next = current.join(location).map_err(|_| invalid())?;
-    if !matches!(next.scheme(), "http" | "https") {
-        return Err(ProviderError::Other(format!(
-            "a redirect to a {}: URL is not followed",
-            next.scheme()
-        )));
-    }
-    // Fetch, step 6: a Location without a fragment keeps the request's.
-    if next.fragment().is_none() {
-        next.set_fragment(current.fragment());
-    }
-    Ok(next)
-}
-
-fn header_map(pairs: &[(String, String)]) -> Result<HeaderMap, ProviderError> {
-    let mut map = HeaderMap::with_capacity(pairs.len());
-    for (name, value) in pairs {
-        let name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| ProviderError::Other(format!("invalid header name: {name}")))?;
-        let value = value
-            .parse::<HeaderValue>()
-            .map_err(|_| ProviderError::Other(format!("invalid value for header {name}")))?;
-        map.append(name, value);
-    }
-    Ok(map)
-}
-
 /// The request's headers with the ones this client adds.
-fn request_headers(headers: &HeaderMap, decompress: bool) -> HeaderMap {
+fn request_headers(headers: &HeaderMap, codings: Codings) -> HeaderMap {
     let mut out = headers.clone();
-    if !out.contains_key(header::USER_AGENT) {
-        out.insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
-    }
     // A range of a compressed representation is not a range of the resource,
     // so a ranged request asks for the identity coding (Fetch, HTTP-network-or-
     // cache fetch). Saying nothing would not do: a request without
@@ -517,12 +543,14 @@ fn request_headers(headers: &HeaderMap, decompress: bool) -> HeaderMap {
     // request that will not decode invite a coding. A request that names its
     // own codings keeps them.
     if !out.contains_key(header::ACCEPT_ENCODING) {
-        let codings = if !decompress || out.contains_key(header::RANGE) {
-            "identity"
+        let codings = if out.contains_key(header::RANGE) {
+            Codings::NONE
         } else {
-            "gzip, br, deflate"
+            codings
         };
-        out.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(codings));
+        if let Ok(offer) = codings.offer().parse() {
+            out.insert(header::ACCEPT_ENCODING, offer);
+        }
     }
     // Trailers are welcome. A conformant HTTP/1.1 server sends a trailer
     // section only to a client that asked for one (RFC 9110 §10.1.4), and
@@ -531,339 +559,105 @@ fn request_headers(headers: &HeaderMap, decompress: bool) -> HeaderMap {
     out
 }
 
-/// The content-codings this client decodes.
-#[derive(Clone, Copy)]
-enum Coding {
-    Gzip,
-    Brotli,
-    Deflate,
-}
-
-/// The coding to decode `headers`' body with, if it is one coding this client
-/// implements. A list of codings, or one it does not know, passes through.
-fn coding(method: &Method, status: StatusCode, headers: &HeaderMap) -> Option<Coding> {
-    if *method == Method::HEAD
-        || status == StatusCode::NO_CONTENT
-        || status == StatusCode::NOT_MODIFIED
-    {
-        return None;
-    }
-    let mut values = headers.get_all(header::CONTENT_ENCODING);
-    let value = values.next()?;
-    if values.next().is_some() {
-        return None;
-    }
-    match value.to_str().ok()?.trim().to_ascii_lowercase().as_str() {
-        "gzip" | "x-gzip" => Some(Coding::Gzip),
-        "br" => Some(Coding::Brotli),
-        "deflate" => Some(Coding::Deflate),
-        _ => None,
-    }
-}
-
-fn inbound(
+fn response(
     method: &Method,
-    url: Url,
-    redirected: bool,
-    response: Response,
-    decompress: bool,
-) -> Inbound {
-    let Response {
+    target: Target,
+    redirects: usize,
+    answer: Answer,
+    codings: Codings,
+    max_decoded: usize,
+    limits: &Limits,
+) -> Response {
+    let Answer {
         status,
         version,
         mut headers,
-        body: incoming,
+        body,
         tls,
-    } = response;
-    let (trailer_tx, trailers) = tokio::sync::oneshot::channel();
-    let raw = frames(incoming, trailer_tx);
-    let coding = coding(method, status, &headers).filter(|_| decompress);
-    let body: ByteStream = match coding {
-        Some(coding) => {
-            headers.remove(header::CONTENT_ENCODING);
-            headers.remove(header::CONTENT_LENGTH);
-            decoded(raw, coding)
-        }
-        None => Box::pin(raw.map(|chunk| chunk.map(|bytes| bytes.to_vec()).map_err(body_error))),
+    } = answer;
+    let (trailers_tx, trailers) = oneshot::channel();
+    let raw = Data {
+        frames: body,
+        trailers: Some(trailers_tx),
+        deadline: limits.body.map(|wait| (wait, None)),
     };
-    Inbound {
+    let data: Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send>> =
+        match codings.of(method, status, &headers) {
+            Some(coding) => {
+                headers.remove(header::CONTENT_ENCODING);
+                headers.remove(header::CONTENT_LENGTH);
+                Box::pin(Decoded::new(raw, coding, max_decoded))
+            }
+            None => Box::pin(raw),
+        };
+    Response {
         status,
         version,
-        url,
-        redirected,
+        target,
+        redirects,
         headers,
-        body,
-        trailers,
+        body: ResponseBody {
+            data,
+            trailers: Some(trailers),
+        },
         tls,
     }
 }
 
-/// The body's data, with its trailer block handed to `trailer_tx` when it
-/// arrives. The sender is dropped when the body ends, so the receiver settles
-/// either way.
-fn frames(
-    mut incoming: ResponseStream,
-    trailer_tx: tokio::sync::oneshot::Sender<Vec<(String, String)>>,
-) -> impl Stream<Item = std::io::Result<Bytes>> + Send + Unpin + 'static {
-    let mut trailer_tx = Some(trailer_tx);
-    futures_util::stream::poll_fn(move |cx| {
+/// The body's data, with its trailer section handed on when it arrives. The
+/// sender is dropped when the body ends, so the receiver settles either way.
+struct Data {
+    frames: ResponseStream,
+    trailers: Option<oneshot::Sender<HeaderMap>>,
+    /// How long the next frame may take, and the timer once it is waited for.
+    deadline: Option<(Duration, Option<Pin<Box<Sleep>>>)>,
+}
+
+impl Stream for Data {
+    type Item = Result<Bytes, Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
         loop {
-            return match incoming.as_mut().poll_next(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(None) => {
-                    trailer_tx.take();
-                    Poll::Ready(None)
-                }
-                Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(std::io::Error::other(e)))),
-                Poll::Ready(Some(Ok(Frame::Data(bytes)))) => Poll::Ready(Some(Ok(bytes))),
-                Poll::Ready(Some(Ok(Frame::Trailers(map)))) => {
-                    if let Some(tx) = trailer_tx.take() {
-                        let _ = tx.send(pairs(&map));
+            match this.frames.as_mut().poll_next(cx) {
+                Poll::Pending => {
+                    let Some((wait, timer)) = &mut this.deadline else {
+                        return Poll::Pending;
+                    };
+                    let timer = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(*wait)));
+                    if timer.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
                     }
-                    continue;
+                    let error = Error::new(
+                        ErrorKind::Limit,
+                        format!("the response's body stopped for {wait:?}"),
+                    )
+                    .with_io(std::io::ErrorKind::TimedOut);
+                    // Nothing more is wanted: the connection goes.
+                    this.frames = Box::pin(futures_util::stream::empty());
+                    this.trailers = None;
+                    this.deadline = None;
+                    return Poll::Ready(Some(Err(error)));
                 }
-            };
-        }
-    })
-}
-
-/// `raw` decoded with `coding`, at most [`DECODED_CHUNK`] bytes at a time. An
-/// empty body stays empty rather than failing as a truncated stream.
-fn decoded(
-    raw: impl Stream<Item = std::io::Result<Bytes>> + Send + Unpin + 'static,
-    coding: Coding,
-) -> ByteStream {
-    use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder};
-    use tokio_util::io::{ReaderStream, StreamReader};
-
-    type Chunks = Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>;
-    let stream = futures_util::stream::once(async move {
-        let mut raw = raw;
-        let Some(first) = raw.next().await else {
-            return Box::pin(futures_util::stream::empty()) as Chunks;
-        };
-        let reader = StreamReader::new(futures_util::stream::once(async { first }).chain(raw));
-        match coding {
-            Coding::Gzip => Box::pin(ReaderStream::with_capacity(
-                GzipDecoder::new(reader),
-                DECODED_CHUNK,
-            )) as Chunks,
-            Coding::Brotli => Box::pin(ReaderStream::with_capacity(
-                BrotliDecoder::new(reader),
-                DECODED_CHUNK,
-            )),
-            Coding::Deflate => Box::pin(ReaderStream::with_capacity(
-                ZlibDecoder::new(reader),
-                DECODED_CHUNK,
-            )),
-        }
-    })
-    .flatten();
-    Box::pin(stream.map_ok(|bytes| bytes.to_vec()).map_err(body_error))
-}
-
-fn body_error(e: std::io::Error) -> ProviderError {
-    ProviderError::Other(format!("body: {e}"))
-}
-
-fn pairs(map: &HeaderMap) -> Vec<(String, String)> {
-    map.iter()
-        .map(|(n, v)| (n.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect()
-}
-
-/// A failure to connect, with the code it is reported under.
-#[derive(Debug)]
-struct ConnectError {
-    code: ErrorCode,
-    message: String,
-}
-
-impl std::fmt::Display for ConnectError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ConnectError {}
-
-impl From<ProxyError> for ConnectError {
-    fn from(e: ProxyError) -> Self {
-        ConnectError {
-            code: e.code,
-            message: e.message,
-        }
-    }
-}
-
-/// The connector to an `https://` proxy: the process trust store, no ALPN —
-/// the proxy is spoken to over HTTP/1.1, whatever the target negotiates.
-fn proxy_tls(trust: &TrustStore) -> TlsConnector {
-    TlsConnector::from(Arc::new(trust.client_config(&[])))
-}
-
-/// DNS and TCP through [`crate::tcp_connect`], TLS through the trust store,
-/// all within one deadline.
-#[derive(Clone)]
-struct Connector {
-    tls: TlsConnector,
-    timeout: Duration,
-    proxies: Option<Arc<Proxies>>,
-    proxy_tls: TlsConnector,
-}
-
-impl Connector {
-    /// A connection to `host:port`, TLS when `secure`, through the proxy when
-    /// one applies — DNS, TCP and TLS within the one deadline.
-    async fn connect(&self, secure: bool, host: String, port: u16) -> Result<Conn, ConnectError> {
-        let tls = self.tls.clone();
-        let proxies = self.proxies.clone();
-        let proxy_tls = self.proxy_tls.clone();
-        let connect = async move {
-            let via = proxies
-                .as_ref()
-                .and_then(|p| p.for_target(if secure { "https" } else { "http" }, &host, port));
-            if let Some(server) = via {
-                if !secure {
-                    // Forwarded: the request goes to the proxy in absolute form.
-                    let wire = server.connect(&proxy_tls).await?;
-                    return Ok(Conn::Proxied(Box::new(wire), false, None));
+                Poll::Ready(frame) => {
+                    if let Some((_, timer)) = &mut this.deadline {
+                        *timer = None;
+                    }
+                    match frame {
+                        None => {
+                            this.trailers = None;
+                            return Poll::Ready(None);
+                        }
+                        Some(Ok(Frame::Data(bytes))) => return Poll::Ready(Some(Ok(bytes))),
+                        Some(Ok(Frame::Trailers(map))) => {
+                            if let Some(tx) = this.trailers.take() {
+                                let _ = tx.send(map);
+                            }
+                        }
+                        Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                    }
                 }
-                let wire = server.tunnel(&proxy_tls, &host, port).await?;
-                let name = ServerName::try_from(host).map_err(|_| ConnectError {
-                    code: ErrorCode::Tls,
-                    message: "the host is not a name TLS can verify".to_string(),
-                })?;
-                let stream = tls.connect(name, wire).await.map_err(|e| ConnectError {
-                    code: ErrorCode::Tls,
-                    message: format!("TLS: {e}"),
-                })?;
-                let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-                let facts = crate::tls_facts::tls_facts(stream.get_ref().1);
-                let wire: BoxWire = Box::new(stream);
-                return Ok(Conn::Proxied(Box::new(wire), h2, facts));
             }
-            let tcp = crate::tcp_connect::connect(&host, port, TCP_KEEPALIVE)
-                .await
-                .map_err(|e| ConnectError {
-                    code: e.code,
-                    message: e.message,
-                })?;
-            if !secure {
-                return Ok(Conn::Plain(tcp));
-            }
-            let name = ServerName::try_from(host).map_err(|_| ConnectError {
-                code: ErrorCode::Tls,
-                message: "the host is not a name TLS can verify".to_string(),
-            })?;
-            let stream = tls.connect(name, tcp).await.map_err(|e| ConnectError {
-                code: ErrorCode::Tls,
-                message: format!("TLS: {e}"),
-            })?;
-            let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-            Ok(Conn::Tls(Box::new(stream), h2))
-        };
-        tokio::time::timeout(self.timeout, connect)
-            .await
-            .map_err(|_| ConnectError {
-                code: ErrorCode::TimedOut,
-                message: format!("no connection within {}s", self.timeout.as_secs()),
-            })?
-    }
-}
-
-/// A connection, plain or TLS, direct or through a proxy.
-pub(crate) enum Conn {
-    Plain(TcpStream),
-    /// The stream, and whether ALPN chose HTTP/2. Boxed: a TLS session is a
-    /// kilobyte, and the pool holds many plain connections too.
-    Tls(Box<TlsStream<TcpStream>>, bool),
-    /// Through the proxy (D205): the stream, whether ALPN chose HTTP/2, and
-    /// what the TLS handshake to the target agreed (D281) — read before the
-    /// stream was boxed, since a boxed wire no longer says. Whether a request
-    /// on it is forwarded or tunnelled is the request's scheme, decided in
-    /// `exchange`.
-    Proxied(Box<BoxWire>, bool, Option<Arc<TlsFacts>>),
-}
-
-impl Conn {
-    /// What the TLS handshake to the target agreed (D281); `None` for
-    /// cleartext, including a request forwarded through a proxy over TLS,
-    /// whose TLS protects the hop to the proxy and not the request.
-    pub(crate) fn tls(&self) -> Option<Arc<TlsFacts>> {
-        match self {
-            Conn::Plain(_) => None,
-            Conn::Tls(stream, _) => crate::tls_facts::tls_facts(stream.get_ref().1),
-            Conn::Proxied(_, _, facts) => facts.clone(),
-        }
-    }
-
-    /// Whether ALPN chose HTTP/2 for this connection.
-    pub(crate) fn is_h2(&self) -> bool {
-        matches!(self, Conn::Tls(_, true) | Conn::Proxied(_, true, _))
-    }
-}
-
-impl AsyncRead for Conn {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Conn::Plain(io) => Pin::new(io).poll_read(cx, buf),
-            Conn::Tls(io, _) => Pin::new(io.as_mut()).poll_read(cx, buf),
-            Conn::Proxied(io, ..) => Pin::new(io.as_mut()).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for Conn {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Conn::Plain(io) => Pin::new(io).poll_write(cx, buf),
-            Conn::Tls(io, _) => Pin::new(io.as_mut()).poll_write(cx, buf),
-            Conn::Proxied(io, ..) => Pin::new(io.as_mut()).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Conn::Plain(io) => Pin::new(io).poll_flush(cx),
-            Conn::Tls(io, _) => Pin::new(io.as_mut()).poll_flush(cx),
-            Conn::Proxied(io, ..) => Pin::new(io.as_mut()).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Conn::Plain(io) => Pin::new(io).poll_shutdown(cx),
-            Conn::Tls(io, _) => Pin::new(io.as_mut()).poll_shutdown(cx),
-            Conn::Proxied(io, ..) => Pin::new(io.as_mut()).poll_shutdown(cx),
-        }
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        match self {
-            Conn::Plain(io) => io.is_write_vectored(),
-            Conn::Tls(io, _) => io.is_write_vectored(),
-            Conn::Proxied(io, ..) => io.is_write_vectored(),
-        }
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Conn::Plain(io) => Pin::new(io).poll_write_vectored(cx, bufs),
-            Conn::Tls(io, _) => Pin::new(io.as_mut()).poll_write_vectored(cx, bufs),
-            Conn::Proxied(io, ..) => Pin::new(io.as_mut()).poll_write_vectored(cx, bufs),
         }
     }
 }
@@ -873,6 +667,8 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use otf_http_net::{ProxyServer, Resolver, TlsProfile, TrustStore};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     /// A request as the test server received it.
@@ -907,9 +703,7 @@ mod tests {
     impl Server {
         async fn start(respond: impl Fn(&Seen) -> Vec<u8> + Send + Sync + 'static) -> Server {
             let respond: Responder = Arc::new(respond);
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .unwrap();
+            let listener = crate::test_proxy::listen().await;
             let port = listener.local_addr().unwrap().port();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let connections = Arc::new(AtomicUsize::new(0));
@@ -938,8 +732,8 @@ mod tests {
             }
         }
 
-        fn url(&self, path: &str) -> Url {
-            Url::parse(&format!("http://127.0.0.1:{}{path}", self.port)).unwrap()
+        fn url(&self, path: &str) -> Target {
+            target("http", "127.0.0.1", self.port, path)
         }
 
         fn seen(&self) -> Vec<Seen> {
@@ -1008,24 +802,53 @@ mod tests {
         out
     }
 
-    fn client() -> HttpClient {
-        HttpClient::new(&TrustStore::bundled())
+    fn target(scheme: &str, host: &str, port: u16, path: &str) -> Target {
+        Target::new(scheme, host, Some(port), path).unwrap()
     }
 
-    fn request(method: Method, url: Url) -> Outbound {
-        Outbound {
-            method,
-            url,
-            headers: Vec::new(),
-            body: Body::Empty,
-            redirects: Redirects::Follow,
-            allow: None,
-            decompress: true,
+    fn tls(trust: &TrustStore) -> ClientConfig {
+        trust.client_config(TlsProfile::Default, &[]).unwrap()
+    }
+
+    fn trusting(trust: &TrustStore) -> Client {
+        Client::new(Connector::new(Resolver::System), tls(trust))
+    }
+
+    fn client() -> Client {
+        trusting(&TrustStore::bundled())
+    }
+
+    /// Resolves the `Location`s these tests send, as a caller's URL parser
+    /// would, and follows them.
+    fn follow(redirect: &Redirect<'_>) -> Decision {
+        let location = redirect.location.to_str().unwrap();
+        let from = redirect.from;
+        let next = match location.strip_prefix("http://") {
+            Some(rest) => {
+                let (authority, path) = rest.split_once('/').unwrap();
+                let (host, port) = authority.split_once(':').unwrap();
+                target("http", host, port.parse().unwrap(), &format!("/{path}"))
+            }
+            None => target("http", from.host(), from.port(), location),
+        };
+        Decision::Follow(next)
+    }
+
+    fn request(method: Method, target: Target) -> Request {
+        Request::new(method, target).with_redirects(follow)
+    }
+
+    fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
+            map.append(name, value.parse().unwrap());
         }
+        map
     }
 
-    async fn text(inbound: Inbound) -> String {
-        String::from_utf8(inbound.bytes(usize::MAX).await.unwrap()).unwrap()
+    async fn text(response: Response) -> String {
+        String::from_utf8(response.body.bytes(usize::MAX).await.unwrap()).unwrap()
     }
 
     /// A server that redirects `/from` to `location` with `status`, and
@@ -1049,13 +872,13 @@ mod tests {
         ("www-authenticate", "secret"),
     ];
 
-    fn with_credentials(mut outbound: Outbound) -> Outbound {
-        outbound.headers = CREDENTIALS
-            .iter()
-            .map(|(n, v)| (n.to_string(), v.to_string()))
-            .chain([("x-kept".to_string(), "yes".to_string())])
-            .collect();
-        outbound
+    fn with_credentials(mut request: Request) -> Request {
+        request.headers = header_map(&CREDENTIALS);
+        request.headers.append(
+            HeaderName::from_static("x-kept"),
+            HeaderValue::from_static("yes"),
+        );
+        request
     }
 
     // Credentials never follow a redirect to another origin: a different port
@@ -1097,15 +920,15 @@ mod tests {
         }
     }
 
-    fn post_with_body(url: Url, body: Body) -> Outbound {
-        let mut outbound = request(Method::POST, url);
-        outbound.headers = vec![
-            ("content-type".to_string(), "application/json".to_string()),
-            ("content-language".to_string(), "en".to_string()),
-            ("content-location".to_string(), "/x".to_string()),
-        ];
-        outbound.body = body;
-        outbound
+    fn post_with_body(target: Target, body: Body) -> Request {
+        let mut post = request(Method::POST, target);
+        post.headers = header_map(&[
+            ("content-type", "application/json"),
+            ("content-language", "en"),
+            ("content-location", "/x"),
+        ]);
+        post.body = body;
+        post
     }
 
     // Fetch, HTTP-redirect fetch step 12: a 303, and a 301/302 for a POST,
@@ -1175,7 +998,7 @@ mod tests {
     }
 
     fn streamed(chunks: &[&'static [u8]]) -> Body {
-        let chunks: Vec<_> = chunks.iter().map(|c| Ok(c.to_vec())).collect();
+        let chunks: Vec<_> = chunks.iter().map(|c| Ok(Bytes::from_static(c))).collect();
         Body::Stream(Box::pin(futures_util::stream::iter(chunks)))
     }
 
@@ -1189,8 +1012,7 @@ mod tests {
             let err = client()
                 .send(post_with_body(server.url("/from"), streamed(&[b"a", b"b"])))
                 .await
-                .err()
-                .expect("a redirect that needs the body again must fail");
+                .expect_err("a redirect that needs the body again must fail");
             assert!(err.to_string().contains("cannot be sent twice"), "{err}");
             assert_eq!(
                 server.seen().len(),
@@ -1228,7 +1050,7 @@ mod tests {
             .send(request(Method::GET, server.url("/0")))
             .await
             .unwrap();
-        assert!(response.redirected);
+        assert_eq!(response.redirects, MAX_REDIRECTS);
         assert_eq!(text(response).await, "end");
 
         let server = chain(MAX_REDIRECTS + 1).await;
@@ -1237,33 +1059,46 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert_eq!(err.code(), Some(ErrorCode::TooManyRedirects));
+        assert_eq!(err.kind(), ErrorKind::TooManyRedirects);
         assert_eq!(server.seen().len(), MAX_REDIRECTS + 1);
     }
 
+    /// The check sees the request that was redirected and what the next would
+    /// be, with the `Location` untouched, and says where to go.
     #[tokio::test]
-    async fn a_location_resolves_and_inherits_the_fragment() {
-        let server = Server::start(|seen| {
-            if seen.path == "/a/b/from" {
-                reply("302 Found", &[("location", "../to?x=1")], b"")
-            } else {
-                reply("200 OK", &[], b"")
-            }
-        })
-        .await;
-        let mut url = server.url("/a/b/from");
-        url.set_fragment(Some("section"));
-        let response = client().send(request(Method::GET, url)).await.unwrap();
-        assert_eq!(response.url.path(), "/a/to");
-        assert_eq!(response.url.query(), Some("x=1"));
-        assert_eq!(response.url.fragment(), Some("section"));
-        // The fragment is never sent.
-        assert!(server.seen().iter().all(|s| !s.path.contains('#')));
+    async fn the_check_sees_each_redirect_and_picks_the_target() {
+        let server = redirecting("303 See Other", "../odd?x=1#frag".to_string()).await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut post = post_with_body(server.url("/from"), Body::Bytes("{}".into()));
+        let to = server.url("/to?chosen");
+        post.redirects = Some(Arc::new(move |redirect: &Redirect<'_>| {
+            log.lock().unwrap().push(format!(
+                "{} {} {}{} -> {} {} after {}",
+                redirect.status,
+                redirect.from_method,
+                redirect.from.host(),
+                redirect.from.path(),
+                redirect.method,
+                redirect.location.to_str().unwrap(),
+                redirect.followed,
+            ));
+            Decision::Follow(to.clone())
+        }));
+        let response = client().send(post).await.unwrap();
+        assert_eq!(response.target, server.url("/to?chosen"));
+        assert_eq!(response.redirects, 1);
+        assert_eq!(server.seen()[1].path, "/to?chosen");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["303 See Other POST 127.0.0.1/from -> GET ../odd?x=1#frag after 0"]
+        );
     }
 
-    // A server cannot send `fetch` somewhere that is not the web.
+    /// A refusal fails the request with the caller's own words, and nothing is
+    /// sent; `Return` hands the redirect itself back.
     #[tokio::test]
-    async fn a_redirect_off_the_web_is_refused() {
+    async fn a_refused_redirect_is_never_sent() {
         for location in [
             "file:///etc/passwd",
             "data:text/plain,hi",
@@ -1271,23 +1106,22 @@ mod tests {
             "javascript:1",
         ] {
             let server = redirecting("302 Found", location.to_string()).await;
-            let err = client()
-                .send(request(Method::GET, server.url("/from")))
-                .await
-                .err()
-                .unwrap_or_else(|| panic!("{location} was followed"));
-            assert!(
-                err.to_string().contains("is not followed"),
-                "{location}: {err}"
-            );
+            let mut get = request(Method::GET, server.url("/from"));
+            get.redirects = Some(Arc::new(|_: &Redirect<'_>| {
+                Decision::Refuse("not on the web".to_string())
+            }));
+            let err = client().send(get).await.err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::Denied, "{location}: {err}");
+            assert_eq!(err.to_string(), "not on the web");
+            assert_eq!(server.seen().len(), 1);
+
+            let mut get = request(Method::GET, server.url("/from"));
+            get.redirects = Some(Arc::new(|_: &Redirect<'_>| Decision::Return));
+            let response = client().send(get).await.unwrap();
+            assert_eq!(response.status, StatusCode::FOUND);
+            assert_eq!(response.headers.get("location").unwrap(), location);
+            assert_eq!(server.seen().len(), 2);
         }
-        let server = redirecting("302 Found", "http://[::1".to_string()).await;
-        assert!(
-            client()
-                .send(request(Method::GET, server.url("/from")))
-                .await
-                .is_err()
-        );
     }
 
     #[tokio::test]
@@ -1298,51 +1132,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status, StatusCode::FOUND);
-        assert!(!response.redirected);
+        assert_eq!(response.redirects, 0);
 
         let server = redirecting("302 Found", "/to".to_string()).await;
         let mut manual = request(Method::GET, server.url("/from"));
-        manual.redirects = Redirects::Manual;
+        manual.redirects = None;
         let response = client().send(manual).await.unwrap();
         assert_eq!(response.status, StatusCode::FOUND);
         assert_eq!(server.seen().len(), 1, "manual mode followed the redirect");
     }
 
-    // Every hop is checked before it is sent: the denied server sees nothing.
+    // Every hop to a new address is checked before it is connected to: the
+    // denied server sees nothing.
     #[tokio::test]
-    async fn every_redirect_hop_is_checked_against_the_allowlist() {
+    async fn the_connect_check_is_asked_about_every_redirect_hop() {
         let denied = Server::start(|_| reply("200 OK", &[], b"leaked")).await;
         let origin = redirecting("302 Found", format!("http://127.0.0.1:{}/x", denied.port)).await;
-        let mut outbound = request(Method::GET, origin.url("/from"));
-        outbound.allow = Some(Arc::new(
-            HostAllowlist::parse([format!("127.0.0.1:{}", origin.port)]).unwrap(),
-        ));
-        let err = client().send(outbound).await.err().unwrap();
-        assert_eq!(err.code(), Some(ErrorCode::PermissionDenied));
+        let allowed = origin.port;
+        let connector = Connector::new(Resolver::System)
+            .with_check(move |attempt| attempt.address.port() == allowed);
+        let client = Client::new(connector, tls(&TrustStore::bundled()));
+        let err = client
+            .send(request(Method::GET, origin.url("/from")))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::Denied);
         assert!(denied.seen().is_empty(), "the denied host was contacted");
     }
 
-    fn gzip(bytes: &[u8]) -> Vec<u8> {
-        use std::io::Write;
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(bytes).unwrap();
-        encoder.finish().unwrap()
-    }
+    use crate::decode::tests::encode;
 
-    fn zlib(bytes: &[u8]) -> Vec<u8> {
-        use std::io::Write;
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(bytes).unwrap();
-        encoder.finish().unwrap()
-    }
-
-    fn brotli(bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        brotli::BrotliCompress(&mut &bytes[..], &mut out, &Default::default()).unwrap();
-        out
-    }
-
-    async fn served(coding: &'static str, body: Vec<u8>) -> Inbound {
+    async fn served(coding: &'static str, body: Vec<u8>) -> Response {
         let server =
             Server::start(move |_| reply("200 OK", &[("content-encoding", coding)], &body)).await;
         client()
@@ -1352,14 +1173,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_three_codings_are_decoded_and_their_headers_dropped() {
+    async fn every_coding_is_decoded_and_its_headers_dropped() {
         let plain = b"hello, decoded world".repeat(50);
         for (coding, encoded) in [
-            ("gzip", gzip(&plain)),
-            ("x-gzip", gzip(&plain)),
-            ("br", brotli(&plain)),
-            ("deflate", zlib(&plain)),
-            ("GZip", gzip(&plain)),
+            ("gzip", encode("gzip", &plain)),
+            ("x-gzip", encode("gzip", &plain)),
+            ("br", encode("br", &plain)),
+            ("deflate", encode("deflate", &plain)),
+            ("zstd", encode("zstd", &plain)),
+            ("GZip", encode("gzip", &plain)),
         ] {
             let response = served(coding, encoded).await;
             assert!(
@@ -1370,23 +1192,27 @@ mod tests {
                 !response.headers.contains_key(header::CONTENT_LENGTH),
                 "{coding}"
             );
-            assert_eq!(response.bytes(usize::MAX).await.unwrap(), plain, "{coding}");
+            assert_eq!(
+                response.body.bytes(usize::MAX).await.unwrap(),
+                plain,
+                "{coding}"
+            );
         }
     }
 
-    // `decompress: false` (D210): the body is the bytes the server sent, and the
+    // `Codings::NONE`: the body is the bytes the server sent, and the
     // headers still describe them. The request asks for no coding unless it
     // named its own.
     #[tokio::test]
     async fn a_request_that_does_not_decompress_gets_the_wire_bytes() {
         let plain = b"stored compressed".repeat(40);
-        let encoded = gzip(&plain);
+        let encoded = encode("gzip", &plain);
         let length = encoded.len().to_string();
         let sent = encoded.clone();
         let server =
             Server::start(move |_| reply("200 OK", &[("content-encoding", "gzip")], &sent)).await;
         let mut raw = request(Method::GET, server.url("/"));
-        raw.decompress = false;
+        raw.codings = Codings::NONE;
         let response = client().send(raw).await.unwrap();
         assert_eq!(
             response.headers.get(header::CONTENT_ENCODING).unwrap(),
@@ -1396,13 +1222,13 @@ mod tests {
             response.headers.get(header::CONTENT_LENGTH).unwrap(),
             length.as_str()
         );
-        assert_eq!(response.bytes(usize::MAX).await.unwrap(), encoded);
+        assert_eq!(response.body.bytes(usize::MAX).await.unwrap(), encoded);
 
         let mut own = request(Method::GET, server.url("/"));
-        own.decompress = false;
-        own.headers = vec![("accept-encoding".to_string(), "gzip".to_string())];
+        own.codings = Codings::NONE;
+        own.headers = header_map(&[("accept-encoding", "gzip")]);
         let response = client().send(own).await.unwrap();
-        assert_eq!(response.bytes(usize::MAX).await.unwrap(), encoded);
+        assert_eq!(response.body.bytes(usize::MAX).await.unwrap(), encoded);
 
         let seen = server.seen();
         assert_eq!(seen[0].header("accept-encoding"), Some("identity"));
@@ -1413,21 +1239,21 @@ mod tests {
     // bytes and the header that describes them arrive together.
     #[tokio::test]
     async fn other_codings_pass_through_untouched() {
-        for coding in ["zstd", "gzip, br", "compress", "identity"] {
+        for coding in ["dcz", "gzip, br", "compress", "identity"] {
             let response = served(coding, b"raw bytes".to_vec()).await;
             assert_eq!(
                 response.headers.get(header::CONTENT_ENCODING).unwrap(),
                 coding,
                 "{coding}"
             );
-            assert_eq!(response.bytes(usize::MAX).await.unwrap(), b"raw bytes");
+            assert_eq!(response.body.bytes(usize::MAX).await.unwrap(), b"raw bytes");
         }
     }
 
     #[tokio::test]
     async fn bodies_with_nothing_to_decode_are_not_decoded() {
         let empty = served("gzip", Vec::new()).await;
-        assert!(empty.bytes(usize::MAX).await.unwrap().is_empty());
+        assert!(empty.body.bytes(usize::MAX).await.unwrap().is_empty());
         for (method, status) in [(Method::HEAD, "200 OK"), (Method::GET, "204 No Content")] {
             let server = Server::start(move |_| {
                 format!("HTTP/1.1 {status}\r\ncontent-encoding: gzip\r\n\r\n").into_bytes()
@@ -1438,7 +1264,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                response.bytes(usize::MAX).await.unwrap().is_empty(),
+                response.body.bytes(usize::MAX).await.unwrap().is_empty(),
                 "{method} {status}"
             );
         }
@@ -1446,32 +1272,66 @@ mod tests {
 
     #[tokio::test]
     async fn a_corrupt_encoding_is_an_error_not_garbage() {
-        let mut broken = gzip(b"some text that will not survive");
+        let mut broken = encode("gzip", b"some text that will not survive");
         let middle = broken.len() / 2;
         broken[middle] ^= 0xff;
         broken.truncate(broken.len() - 4);
         let response = served("gzip", broken).await;
-        assert!(response.bytes(usize::MAX).await.is_err());
+        assert!(response.body.bytes(usize::MAX).await.is_err());
     }
 
     // A highly compressible body expands a bounded piece at a time: 16 MiB of
     // zeros is a few kilobytes of gzip, and no single chunk may be the whole.
     #[tokio::test]
     async fn decoding_expands_a_bounded_chunk_at_a_time() {
-        use std::io::Write;
         let plain = vec![0u8; 16 * 1024 * 1024];
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-        encoder.write_all(&plain).unwrap();
-        let encoded = encoder.finish().unwrap();
+        let encoded = encode("gzip", &plain);
         assert!(encoded.len() < 64 * 1024);
         let mut response = served("gzip", encoded).await;
         let mut total = 0;
-        while let Some(chunk) = response.body.next().await {
+        while let Some(chunk) = response.body.chunk().await {
             let chunk = chunk.unwrap();
-            assert!(chunk.len() <= DECODED_CHUNK, "a {} byte chunk", chunk.len());
+            assert!(chunk.len() <= 64 * 1024, "a {} byte chunk", chunk.len());
             total += chunk.len();
         }
         assert_eq!(total, plain.len());
+    }
+
+    /// The limit a request sets on its decoded body, over the wire.
+    #[tokio::test]
+    async fn a_decompression_bomb_from_a_server_hits_the_requests_limit() {
+        let zeros = vec![0u8; 32 << 20];
+        for coding in ["gzip", "deflate", "br", "zstd"] {
+            let bomb = encode(coding, &zeros);
+            let server =
+                Server::start(move |_| reply("200 OK", &[("content-encoding", coding)], &bomb))
+                    .await;
+            let mut get = request(Method::GET, server.url("/"));
+            get.max_decoded = 1 << 20;
+            let response = client().send(get).await.unwrap();
+            let error = response.body.bytes(usize::MAX).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Limit, "{coding}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_codings_asked_for_are_offered_and_decoded() {
+        let coded = encode("br", b"text");
+        let sent = coded.clone();
+        let server =
+            Server::start(move |_| reply("200 OK", &[("content-encoding", "br")], &sent)).await;
+        let mut get = request(Method::GET, server.url("/"));
+        get.codings = Codings {
+            brotli: false,
+            ..Codings::ALL
+        };
+        let response = client().send(get).await.unwrap();
+        assert_eq!(response.headers.get("content-encoding").unwrap(), "br");
+        assert_eq!(response.body.bytes(100).await.unwrap(), coded);
+        assert_eq!(
+            server.seen()[0].header("accept-encoding"),
+            Some("gzip, deflate, zstd")
+        );
     }
 
     #[tokio::test]
@@ -1482,18 +1342,18 @@ mod tests {
             .await
             .unwrap();
         let mut custom = request(Method::GET, server.url("/"));
-        custom.headers = vec![
-            ("user-agent".to_string(), "mine/1".to_string()),
-            ("accept-encoding".to_string(), "identity".to_string()),
-        ];
+        custom.headers = header_map(&[("user-agent", "mine/1"), ("accept-encoding", "identity")]);
         client().send(custom).await.unwrap();
         let mut ranged = request(Method::GET, server.url("/"));
-        ranged.headers = vec![("range".to_string(), "bytes=0-9".to_string())];
+        ranged.headers = header_map(&[("range", "bytes=0-9")]);
         client().send(ranged).await.unwrap();
 
         let seen = server.seen();
-        assert_eq!(seen[0].header("user-agent"), Some(USER_AGENT));
-        assert_eq!(seen[0].header("accept-encoding"), Some("gzip, br, deflate"));
+        assert_eq!(seen[0].header("user-agent"), None, "that is the caller's");
+        assert_eq!(
+            seen[0].header("accept-encoding"),
+            Some("gzip, deflate, br, zstd")
+        );
         assert_eq!(seen[0].header("te"), Some("trailers"));
         assert_eq!(seen[1].header("user-agent"), Some("mine/1"));
         assert_eq!(seen[1].header("accept-encoding"), Some("identity"));
@@ -1512,21 +1372,22 @@ mod tests {
                 .to_vec()
         })
         .await;
-        let response = client()
+        let mut response = client()
             .send(request(Method::GET, server.url("/")))
             .await
             .unwrap();
-        let trailers = response.trailers;
-        let mut body = response.body;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = body.next().await {
-            bytes.extend(chunk.unwrap());
-        }
-        assert_eq!(bytes, b"ok");
-        assert_eq!(
-            trailers.await.unwrap(),
-            [("grpc-status".to_string(), "0".to_string())]
-        );
+        let trailers = response.body.trailers();
+        assert_eq!(response.body.bytes(100).await.unwrap(), b"ok");
+        assert_eq!(trailers.await, header_map(&[("grpc-status", "0")]));
+        // None, or a body dropped unread: empty rather than never.
+        let server = Server::start(|_| reply("200 OK", &[], b"ok")).await;
+        let mut response = client()
+            .send(request(Method::GET, server.url("/")))
+            .await
+            .unwrap();
+        let trailers = response.body.trailers();
+        drop(response);
+        assert!(trailers.await.is_empty());
     }
 
     // A pooled connection is reused for the same origin, and only for it.
@@ -1554,9 +1415,7 @@ mod tests {
     // handshake is the case the connect deadline exists for.
     #[tokio::test]
     async fn a_handshake_that_never_finishes_times_out() {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
+        let listener = crate::test_proxy::listen().await;
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let mut held = Vec::new();
@@ -1564,73 +1423,99 @@ mod tests {
                 held.push(socket);
             }
         });
-        let client =
-            HttpClient::with_connect_timeout(&TrustStore::bundled(), Duration::from_millis(200));
-        let url = Url::parse(&format!("https://localhost:{port}/")).unwrap();
+        let client = client().with_limits(Limits {
+            connect: Duration::from_millis(200),
+            ..Limits::default()
+        });
+        let url = target("https", "localhost", port, "/");
         let started = std::time::Instant::now();
         let err = client.send(request(Method::GET, url)).await.err().unwrap();
-        assert_eq!(err.code(), Some(ErrorCode::TimedOut), "{err}");
+        assert_eq!(err.kind(), ErrorKind::Connect, "{err}");
+        assert_eq!(err.io_kind(), Some(std::io::ErrorKind::TimedOut), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    /// The two deadlines that are off by default: for the head, and for each
+    /// wait on the body.
     #[tokio::test]
-    async fn connect_failures_carry_their_code() {
+    async fn a_server_that_goes_quiet_meets_the_callers_deadlines() {
+        let quiet = Limits {
+            head: Some(Duration::from_millis(200)),
+            body: Some(Duration::from_millis(200)),
+            ..Limits::default()
+        };
+        let client = client().with_limits(quiet);
+        let silent = Server::start(|_| Vec::new()).await;
+        let error = client
+            .send(request(Method::GET, silent.url("/")))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Limit, "{error}");
+        assert_eq!(error.io_kind(), Some(std::io::ErrorKind::TimedOut));
+
+        let half =
+            Server::start(|_| b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhalf".to_vec()).await;
+        let mut response = client
+            .send(request(Method::GET, half.url("/")))
+            .await
+            .unwrap();
+        // The time the caller takes between chunks does not count.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(response.body.chunk().await.unwrap().unwrap(), "half");
+        let error = response.body.chunk().await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Limit, "{error}");
+        assert!(response.body.chunk().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_head_past_its_limit_is_refused() {
+        let server =
+            Server::start(|_| reply("200 OK", &[("x-long", &"x".repeat(5000))], b"")).await;
+        let mut limits = Limits::default();
+        limits.h1.max_head_bytes = 4096;
+        let send = client()
+            .with_limits(limits)
+            .send(request(Method::GET, server.url("/")))
+            .await;
+        assert_eq!(send.unwrap_err().kind(), ErrorKind::Limit);
+    }
+
+    #[tokio::test]
+    async fn connect_failures_carry_their_kind() {
         let refused = client()
-            .send(request(
-                Method::GET,
-                Url::parse("http://127.0.0.1:1/").unwrap(),
-            ))
+            .send(request(Method::GET, target("http", "127.0.0.1", 1, "/")))
             .await
             .err()
             .unwrap();
+        assert_eq!(refused.kind(), ErrorKind::Connect, "{refused}");
         assert_eq!(
-            refused.code(),
-            Some(ErrorCode::ConnectionRefused),
-            "{refused}"
+            refused.io_kind(),
+            Some(std::io::ErrorKind::ConnectionRefused)
         );
         let dns = client()
             .send(request(
                 Method::GET,
-                Url::parse("http://no.such.host.invalid/").unwrap(),
+                target("http", "no.such.host.invalid", 80, "/"),
             ))
             .await
             .err()
             .unwrap();
-        assert_eq!(dns.code(), Some(ErrorCode::Dns), "{dns}");
+        assert_eq!(dns.kind(), ErrorKind::Resolve, "{dns}");
     }
 
-    // The URL's credentials and query are the program's secrets; an error is
-    // text that ends up in logs (D141).
+    // The query and the header fields are the program's secrets; an error is text
+    // that ends up in logs.
     #[tokio::test]
     async fn an_error_never_repeats_the_url() {
-        let url = Url::parse("http://user:hunter2@127.0.0.1:1/path?token=s3cret").unwrap();
-        let err = client()
-            .send(request(Method::GET, url))
-            .await
-            .err()
-            .unwrap();
-        let text = err.to_string();
-        for secret in ["hunter2", "s3cret", "user", "token"] {
+        let mut get = request(
+            Method::GET,
+            target("http", "127.0.0.1", 1, "/path?token=s3cret"),
+        );
+        get.headers = header_map(&[("authorization", "Basic hunter2")]);
+        let shown = format!("{get:?}");
+        let text = format!("{shown} {}", client().send(get).await.err().unwrap());
+        for secret in ["hunter2", "s3cret", "path", "token"] {
             assert!(!text.contains(secret), "{secret} leaked: {text}");
-        }
-    }
-
-    #[tokio::test]
-    async fn only_web_urls_are_sent() {
-        for url in [
-            "ftp://example.com/",
-            "file:///etc/passwd",
-            "data:text/plain,x",
-        ] {
-            let err = client()
-                .send(request(Method::GET, Url::parse(url).unwrap()))
-                .await
-                .err()
-                .unwrap_or_else(|| panic!("{url} was sent"));
-            assert!(
-                err.to_string().contains("cannot be fetched"),
-                "{url}: {err}"
-            );
         }
     }
 
@@ -1641,30 +1526,67 @@ mod tests {
             .send(request(Method::GET, server.url("/")))
             .await
             .unwrap();
-        assert!(response.bytes(1024).await.is_err());
+        assert!(response.body.bytes(1024).await.is_err());
     }
 
-    #[test]
-    fn origins_compare_scheme_host_and_port() {
-        let u = |s: &str| Url::parse(s).unwrap();
-        assert!(same_origin(&u("http://a/x"), &u("http://a:80/y")));
-        assert!(!same_origin(&u("http://a/"), &u("https://a/")));
-        assert!(!same_origin(&u("http://a/"), &u("http://b/")));
-        assert!(!same_origin(&u("http://a/"), &u("http://a:8080/")));
-        assert!(same_origin(&u("https://a/"), &u("https://a:443/")));
+    /// An origin that turns out to be HTTP/1.1 waits only for its first
+    /// connect, then connects in parallel, since concurrency there *is* more
+    /// connections, and is known from then on.
+    #[tokio::test]
+    async fn an_http1_origin_still_gets_parallel_connections() {
+        let ca = Ca::new("H1 Client CA");
+        let acceptor = crate::test_h2::acceptor(ca.leaf(&["localhost"]), &["http/1.1"]);
+        let listener = crate::test_proxy::listen().await;
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let mut io = BufReader::new(acceptor.accept(tcp).await.unwrap());
+                    let mut line = String::new();
+                    while io.read_line(&mut line).await.is_ok_and(|n| n > 0) {
+                        if line == "\r\n" {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let answer = reply("200 OK", &[], b"GET");
+                            io.get_mut().write_all(&answer).await.unwrap();
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+        let client = trusting(&ca.trust());
+        let sends = (0..8).map(|_| {
+            client.send(request(
+                Method::GET,
+                target("https", "localhost", port, "/"),
+            ))
+        });
+        for response in futures_util::future::join_all(sends).await {
+            let response = response.unwrap();
+            assert_eq!(response.version, Version::Http11);
+            let agreed = response.tls.clone().unwrap();
+            assert_eq!(agreed.alpn.as_deref(), Some("http/1.1"));
+            assert_eq!(text(response).await, "GET");
+        }
+        assert!(
+            connections.load(Ordering::SeqCst) >= 2,
+            "HTTP/1.1 requests must not queue on one connection"
+        );
     }
 
-    // --- The outbound proxy (D205) ------------------------------------------
+    // --- The proxy -----------------------------------------------------------
 
-    use crate::proxy::test_proxy::{self, Mode};
-    use crate::trust::test_pki::{Ca, tls_server};
+    use crate::test_pki::Ca;
+    use crate::test_proxy::{self, Mode};
 
     /// An origin on loopback answering every request with `body`, recording
     /// each request head it received.
     async fn origin(body: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
+        let listener = crate::test_proxy::listen().await;
         let port = listener.local_addr().unwrap().port();
         let heads = Arc::new(Mutex::new(Vec::new()));
         let seen = heads.clone();
@@ -1696,27 +1618,42 @@ mod tests {
         (port, heads)
     }
 
-    fn via(url: &str, no_proxy: &[&str]) -> Option<Arc<Proxies>> {
-        let list: Vec<String> = no_proxy.iter().map(|s| s.to_string()).collect();
-        Some(Proxies::from_flags(url, &list).unwrap().shared())
+    /// `client`, through the proxy at `url` except for `bypass`.
+    fn via(client: Client, url: &str, bypass: &[&str], trust: &TrustStore) -> Client {
+        let server = ProxyServer::parse(url).unwrap();
+        let proxies = Proxies::new(Some(server.clone()), Some(server), bypass).unwrap();
+        client.with_proxies(proxies, tls(trust))
     }
 
-    async fn proxied_text(client: &HttpClient, request: Outbound) -> Result<String, ProviderError> {
+    fn through(port: u16, bypass: &[&str]) -> Client {
+        let url = format!("http://127.0.0.1:{port}");
+        via(client(), &url, bypass, &TrustStore::bundled())
+    }
+
+    async fn proxied_text(client: &Client, request: Request) -> Result<String, Error> {
         let response = client.send(request).await?;
         assert_eq!(response.status, StatusCode::OK);
-        let bytes = response.bytes(1 << 20).await?;
+        let bytes = response.body.bytes(1 << 20).await?;
         Ok(String::from_utf8(bytes).unwrap())
+    }
+
+    fn get(scheme: &str, host: &str, port: u16, path: &str) -> Request {
+        request(Method::GET, target(scheme, host, port, path))
     }
 
     #[tokio::test]
     async fn an_http_target_is_forwarded_in_absolute_form_with_credentials() {
         let (port, origin_heads) = origin("forwarded").await;
         let proxy = test_proxy::start(Mode::Auth("Basic dTpw")).await;
-        let client = client().with_proxy(via(&format!("http://u:p@127.0.0.1:{}", proxy.port), &[]));
-        let url = Url::parse(&format!("http://api.test:{port}/a?b=1")).unwrap();
-        let mut request = Outbound::get(url);
+        let client = via(
+            client(),
+            &format!("http://u:p@127.0.0.1:{}", proxy.port),
+            &[],
+            &TrustStore::bundled(),
+        );
+        let mut request = get("http", "api.test", port, "/a?b=1");
         // The program's own value is replaced, never passed on beside ours.
-        request.headers = vec![("proxy-authorization".into(), "Basic forged".into())];
+        request.headers = header_map(&[("proxy-authorization", "Basic forged")]);
         assert_eq!(proxied_text(&client, request).await.unwrap(), "forwarded");
         let heads = proxy.heads();
         assert_eq!(heads.len(), 1, "{heads:?}");
@@ -1737,23 +1674,29 @@ mod tests {
     #[tokio::test]
     async fn an_https_target_is_tunnelled_and_verified_inside_it() {
         let ca = Ca::new("Proxy Test CA");
-        let (port, server) = tls_server(
-            ca.leaf(&["api.test"]),
-            &["http/1.1"],
-            b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\ntunneled",
-        )
-        .await;
+        let acceptor = crate::test_h2::acceptor(ca.leaf(&["api.test"]), &["http/1.1"]);
+        let listener = crate::test_proxy::listen().await;
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf).await;
+            let _ = tls.write_all(&reply("200 OK", &[], b"tunneled")).await;
+            let _ = tls.read(&mut buf).await;
+        });
         let proxy = test_proxy::start(Mode::Open).await;
-        let client = HttpClient::new(&ca.trust())
-            .with_proxy(via(&format!("http://127.0.0.1:{}", proxy.port), &[]));
-        let url = Url::parse(&format!("https://api.test:{port}/")).unwrap();
-        assert_eq!(
-            proxied_text(&client, Outbound::get(url)).await.unwrap(),
-            "tunneled"
+        let client = via(
+            trusting(&ca.trust()),
+            &format!("http://127.0.0.1:{}", proxy.port),
+            &[],
+            &ca.trust(),
         );
-        assert!(
-            server.await.unwrap().is_some(),
-            "the target's handshake failed"
+        assert_eq!(
+            proxied_text(&client, get("https", "api.test", port, "/"))
+                .await
+                .unwrap(),
+            "tunneled"
         );
         let heads = proxy.heads();
         assert!(heads[0].starts_with(&format!("CONNECT api.test:{port} HTTP/1.1\r\n")));
@@ -1764,78 +1707,78 @@ mod tests {
         let ca = Ca::new("Proxy Test CA");
         let (port, _origin_heads) = origin("over tls").await;
         let proxy = test_proxy::start_tls(Mode::Open, ca.leaf(&["localhost"])).await;
-        let url = Url::parse(&format!("http://api.test:{port}/")).unwrap();
-        let trusted = HttpClient::new(&ca.trust())
-            .with_proxy(via(&format!("https://localhost:{}", proxy.port), &[]));
+        let url = format!("https://localhost:{}", proxy.port);
+        let trusted = via(client(), &url, &[], &ca.trust());
         assert_eq!(
-            proxied_text(&trusted, Outbound::get(url.clone()))
+            proxied_text(&trusted, get("http", "api.test", port, "/"))
                 .await
                 .unwrap(),
             "over tls"
         );
         // The same proxy, not trusted: refused at its certificate.
-        let untrusted = client().with_proxy(via(&format!("https://localhost:{}", proxy.port), &[]));
-        let Err(error) = untrusted.send(Outbound::get(url)).await else {
-            panic!("an untrusted proxy was used");
-        };
-        assert_eq!(error.code(), Some(ErrorCode::Tls), "{error}");
+        let untrusted = via(client(), &url, &[], &TrustStore::bundled());
+        let error = untrusted
+            .send(get("http", "api.test", port, "/"))
+            .await
+            .expect_err("an untrusted proxy was used");
+        assert_eq!(error.kind(), ErrorKind::Tls, "{error}");
     }
 
     #[tokio::test]
     async fn an_exception_goes_direct_and_the_proxy_sees_nothing() {
         let proxy = test_proxy::start(Mode::Open).await;
-        let client = client().with_proxy(via(
-            &format!("http://127.0.0.1:{}", proxy.port),
-            &["api.test"],
-        ));
+        let client = through(proxy.port, &["api.test"]);
         // Direct, `api.test` does not resolve: proof it did not go through.
-        let url = Url::parse("http://api.test:9/").unwrap();
-        let Err(error) = client.send(Outbound::get(url)).await else {
-            panic!("an exception was proxied");
-        };
-        assert_eq!(error.code(), Some(ErrorCode::Dns), "{error}");
+        let error = client
+            .send(get("http", "api.test", 9, "/"))
+            .await
+            .expect_err("an exception was proxied");
+        assert_eq!(error.kind(), ErrorKind::Resolve, "{error}");
         assert!(proxy.heads().is_empty());
     }
 
+    /// The connect check judges the proxy's address and, when the target is an
+    /// address too, the target's: a refused one is never asked for.
     #[tokio::test]
-    async fn the_allowlist_still_judges_the_target_not_the_proxy() {
+    async fn the_check_judges_the_target_through_a_proxy() {
         let proxy = test_proxy::start(Mode::Open).await;
-        let client = client().with_proxy(via(&format!("http://127.0.0.1:{}", proxy.port), &[]));
-        let mut request = Outbound::get(Url::parse("http://denied.test:80/").unwrap());
-        request.allow = Some(Arc::new(
-            HostAllowlist::parse(&["allowed.test".to_string()]).unwrap(),
-        ));
-        let Err(error) = client.send(request).await else {
-            panic!("a denied host was fetched");
-        };
-        assert_eq!(error.code(), Some(ErrorCode::PermissionDenied), "{error}");
+        let connector = Connector::new(Resolver::System)
+            .with_check(|attempt| attempt.purpose == otf_http_net::Purpose::Proxy);
+        let trust = TrustStore::bundled();
+        let client = via(
+            Client::new(connector, tls(&trust)),
+            &format!("http://127.0.0.1:{}", proxy.port),
+            &[],
+            &trust,
+        );
+        for scheme in ["http", "https"] {
+            let error = client
+                .send(get(scheme, "192.0.2.1", 80, "/"))
+                .await
+                .expect_err("a denied address was fetched");
+            assert_eq!(error.kind(), ErrorKind::Denied, "{error}");
+        }
         assert!(
             proxy.heads().is_empty(),
-            "the proxy was asked for a denied host"
+            "the proxy was asked for a denied address"
         );
     }
 
     #[tokio::test]
-    async fn a_refused_tunnel_reaches_fetch_as_err_proxy_tunnel() {
+    async fn a_refused_tunnel_is_a_proxy_error() {
         let proxy = test_proxy::start(Mode::Refuse).await;
-        let client = client().with_proxy(via(&format!("http://127.0.0.1:{}", proxy.port), &[]));
-        let Err(error) = client
-            .send(Outbound::get(Url::parse("https://api.test/").unwrap()))
+        let error = through(proxy.port, &[])
+            .send(get("https", "api.test", 443, "/"))
             .await
-        else {
-            panic!("a refused tunnel succeeded");
-        };
-        assert_eq!(error.code(), Some(ErrorCode::ProxyTunnel), "{error}");
+            .expect_err("a refused tunnel succeeded");
+        assert_eq!(error.kind(), ErrorKind::Proxy, "{error}");
         assert!(error.to_string().contains("403"), "{error}");
     }
 
-    // D206: a response the server cut short is ERR_CONNECTION_RESET with a
-    // sentence, not hyper's chain of wrappers.
+    // A response the server cut short is one sentence, not a chain of wrappers.
     #[tokio::test]
-    async fn a_response_cut_short_is_a_coded_reset() {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
+    async fn a_response_cut_short_is_a_reset() {
+        let listener = crate::test_proxy::listen().await;
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -1843,11 +1786,16 @@ mod tests {
             let _ = socket.read(&mut buf).await;
             // Nothing at all: the connection closes before a response.
         });
-        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        let Err(error) = client().send(Outbound::get(url)).await else {
-            panic!("an empty answer was a response");
-        };
-        assert_eq!(error.code(), Some(ErrorCode::ConnectionReset), "{error}");
+        let error = client()
+            .send(get("http", "127.0.0.1", port, "/"))
+            .await
+            .expect_err("an empty answer was a response");
+        assert_eq!(error.kind(), ErrorKind::Closed, "{error}");
+        assert_eq!(
+            error.io_kind(),
+            Some(std::io::ErrorKind::ConnectionReset),
+            "{error}"
+        );
         assert_eq!(
             error.to_string(),
             "the connection closed before the response completed"

@@ -73,15 +73,16 @@ or operating-system store is read anywhere (a test checks).
 
 ## M3: Client
 
-- [ ] Pools and connection choice, from `client/select.rs`
-- [ ] Requests over HTTP/1.1 and HTTP/2, from `client/h1.rs` and `client/h2.rs`
-- [ ] Redirects with the redirect check, and the header stripping of SPEC §6
-- [ ] Decompression through `otf-compress`: gzip, deflate, Brotli, and Zstandard
+- [x] Pools and connection choice, from `client/select.rs`
+- [x] Requests over HTTP/1.1 and HTTP/2, from `client/h1.rs` and `client/h2.rs`
+- [x] Redirects with the redirect check, and the header stripping of SPEC §6
+- [x] Decompression through `otf-compress`: gzip, deflate, Brotli, and Zstandard
       (new), each with an output limit and a test for a decompression bomb
-- [ ] The WebSocket client, from `ws_conn.rs` and ES-Runtime's client handshake
-- [ ] An example that fetches a page with only `-net` and `-client`
-- [ ] Benchmarks: a committed script comparing against ES-Runtime's current
-      client, with the same requests
+- [x] The WebSocket client, from `ws_conn.rs` and ES-Runtime's client handshake
+- [x] An example that fetches a page with only `-net` and `-client`
+- [x] Benchmarks: a committed script comparing against ES-Runtime's current
+      client, with the same requests (`tsr bench:client`)
+- [x] A fuzz target for the decoding path
 
 **Done when:** the benchmark shows no regression, and the browser's network
 process can fetch a page over HTTPS.
@@ -91,7 +92,8 @@ process can fetch a page over HTTPS.
 - [ ] HTTP/1.1 and HTTP/2 connections, from `h1_conn.rs` and `h2_conn.rs`
 - [ ] Protocol choice by ALPN and preface, from `prefixed.rs` and ES-Runtime's
       `serve_connection`
-- [ ] WebSocket upgrades, from `ws_conn.rs`
+- [ ] WebSocket upgrades, from `ws_conn.rs` (first decide Q4 in
+      [DECISIONS.md](DECISIONS.md))
 - [ ] A TLS configuration the caller can replace while running
 - [ ] Choosing a certificate by SNI: several certificates per server (SPEC §4.4)
 - [ ] `scripts/h2spec.sh` and `scripts/autobahn.sh` moved here

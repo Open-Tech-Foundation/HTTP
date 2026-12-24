@@ -2,7 +2,7 @@
 # are in docs/SPEC.md §2.
 [workspace]
 resolver = "3"
-members = ["crates/otf-http-net", "crates/otf-http-proto"]
+members = ["crates/otf-http-client", "crates/otf-http-net", "crates/otf-http-proto"]
 # cargo-fuzz needs its own workspace: it builds with sanitizer flags on nightly.
 exclude = ["fuzz"]
 
@@ -16,6 +16,13 @@ repository = "https://github.com/Open-Tech-Foundation/HTTP"
 authors = ["Open Tech Foundation <https://opentechf.org> and its contributors"]
 
 [workspace.dependencies]
+otf-http-net = { path = "crates/otf-http-net", version = "0.1.0" }
+otf-http-proto = { path = "crates/otf-http-proto", version = "0.1.0" }
+# Decompression (D9): the codings HTTP uses, and no others.
+otf-compress = { version = "0.3", default-features = false, features = ["brotli", "gzip", "zstd"] }
+# The client's body chunks and streams (D17). tokio brings `bytes` too.
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # TLS (D6). aws-lc-rs is also the source of random DNS query ids (D14).
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -47,3 +54,7 @@ indexing_slicing = "warn"
 
 [profile.dev]
 debug = "line-tables-only"
+
+# The decoders' tests go through hundreds of MiB, which takes minutes otherwise.
+[profile.dev.package.otf-compress]
+opt-level = 3

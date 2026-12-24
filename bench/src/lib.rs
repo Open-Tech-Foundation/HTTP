@@ -1,0 +1,80 @@
+//! What both clients are asked to do, so that only the client differs.
+#![forbid(unsafe_code)]
+
+use std::time::Instant;
+
+/// How many pieces a streamed upload has, and how large each is.
+pub const PIECES: usize = 64;
+pub const PIECE: usize = 64 * 1024;
+
+/// The fields every request carries. Both clients would otherwise add
+/// different ones.
+pub const HEADERS: [(&str, &str); 2] = [
+    ("user-agent", "otf-http-bench"),
+    ("accept-encoding", "gzip"),
+];
+
+/// What the command line asks for.
+pub struct Plan {
+    /// Over HTTP/2 and TLS, or HTTP/1.1 in the clear.
+    pub h2: bool,
+    pub port: u16,
+    /// A PEM file with the CA to trust.
+    pub ca: String,
+    /// Streamed uploads rather than `GET`s.
+    pub upload: bool,
+    /// Requests in flight at a time.
+    pub width: usize,
+    /// Requests in all.
+    pub count: usize,
+}
+
+impl Plan {
+    pub fn read() -> Plan {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let [protocol, port, ca, workload, width, count] = &args[..] else {
+            panic!("usage: <h1|h2> <port> <ca.pem> <get|upload> <width> <count>");
+        };
+        Plan {
+            h2: protocol == "h2",
+            port: port.parse().unwrap(),
+            ca: ca.clone(),
+            upload: workload == "upload",
+            width: width.parse().unwrap(),
+            count: count.parse().unwrap(),
+        }
+    }
+
+    pub fn host(&self) -> &'static str {
+        // A name for the certificate; the address needs no resolving.
+        if self.h2 { "localhost" } else { "127.0.0.1" }
+    }
+
+    /// The body every answer must have.
+    pub fn expected(&self) -> Vec<u8> {
+        if self.upload {
+            (PIECES * PIECE).to_string().into_bytes()
+        } else {
+            b"Hello, World!".to_vec()
+        }
+    }
+
+    /// Runs `request` `count` times, `width` at a time, after one to connect,
+    /// and prints the milliseconds it took.
+    pub async fn run<F: Future<Output = Vec<u8>>>(&self, request: impl Fn() -> F) {
+        let expected = self.expected();
+        assert_eq!(request().await, expected);
+        let started = Instant::now();
+        for _ in 0..self.count / self.width {
+            let batch = (0..self.width).map(|_| request());
+            for body in futures_util::future::join_all(batch).await {
+                assert_eq!(body, expected);
+            }
+        }
+        println!("MS={:.1}", started.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+pub fn piece() -> Vec<u8> {
+    vec![7; PIECE]
+}

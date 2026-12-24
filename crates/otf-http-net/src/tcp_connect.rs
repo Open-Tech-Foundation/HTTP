@@ -374,7 +374,7 @@ mod tests {
     }
 
     async fn listen() -> (TcpListener, u16) {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let listener = crate::test_proxy::listen().await;
         let port = listener.local_addr().unwrap().port();
         (listener, port)
     }

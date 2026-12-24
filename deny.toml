@@ -43,6 +43,7 @@ allow-wildcard-paths = true
 allow = [
     "otf-http-proto",
     "otf-http-net",
+    "otf-http-client",
     # D2: the only I/O dependency, and what it brings.
     "tokio",
     "bytes",
@@ -80,6 +81,13 @@ allow = [
     "webpki-roots",
     # D9: decompression.
     "otf-compress",
+    "brotli-decompressor",
+    "alloc-no-stdlib",
+    # D17: body streams, and what they bring.
+    "futures-util",
+    "futures-core",
+    "futures-task",
+    "slab",
 ]
 
 [sources]
