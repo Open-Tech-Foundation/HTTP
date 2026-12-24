@@ -129,18 +129,24 @@ never ships (as D13).
   `aws-lc` reads `OPENSSL_ia32cap` (`OPENSSL_armcap` on Arm), which masks CPU
   features, and tokio's runtime builder, which the caller runs, reads variables of
   its own. None names a proxy, a certificate or a server.
+- **No runtime of our own.** Library code never builds a tokio runtime; it runs on
+  the caller's, which decides its threads and its lifetime. A test reads every
+  crate's source for one (`otf-http-net/tests/ambient.rs`), as for the environment.
 
 *Rejected:* `url` and `base64`, as ES-Runtime has; `getrandom`, a second source of
 randomness; allowing `unsafe` in one module.
 
 ## D15: Happy Eyeballs staggers every address
-2026-12-24. Addresses alternate between the families and each starts 300 ms after
-the one before, or at once when an attempt fails (RFC 8305). ES-Runtime's code
+2026-12-24. Addresses alternate between the families and each starts 250 ms after
+the one before, or at once when an attempt fails. 250 ms is RFC 8305 §5's
+recommended default, and what ES-Runtime plans for its HTTP/3 race (ES D218,
+proposed). ES-Runtime's code
 raced the two families once and tried the addresses inside a family strictly one
 after another, so one dead address held up the rest of its family until the
 system gave up on it.
 *Rejected:* keeping that behaviour, which the 30 s deadline would often cut off
-before the working address was tried.
+before the working address was tried; ES-Runtime's 300 ms, which it kept only so
+that replacing hyper's connector changed nothing.
 
 ## D16: What changed in the code moved for otf-http-net
 2026-12-24. Beyond D14 and D15, `otf-http-net` differs from the ES-Runtime modules

@@ -93,6 +93,7 @@ process can fetch a page over HTTPS.
       `serve_connection`
 - [ ] WebSocket upgrades, from `ws_conn.rs`
 - [ ] A TLS configuration the caller can replace while running
+- [ ] Choosing a certificate by SNI: several certificates per server (SPEC §4.4)
 - [ ] `scripts/h2spec.sh` and `scripts/autobahn.sh` moved here
 
 **Done when:** h2spec passes every case over TLS; Autobahn is clean for client

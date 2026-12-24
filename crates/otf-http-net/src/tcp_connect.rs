@@ -20,9 +20,9 @@ use tokio::net::{TcpSocket, TcpStream};
 use crate::dns::StubResolver;
 use crate::{Error, ErrorKind};
 
-/// How long one attempt has before the next starts beside it. RFC 8305 §5
-/// recommends 250 ms and allows more.
-const ATTEMPT_DELAY: Duration = Duration::from_millis(300);
+/// How long one attempt has before the next starts beside it: RFC 8305 §5's
+/// recommended default.
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 /// How names become addresses. An IP address needs neither.
 #[derive(Debug, Clone)]
@@ -501,8 +501,8 @@ mod tests {
             started,
             at(&[
                 ("192.0.2.1:80", 0),
-                ("192.0.2.2:80", 300),
-                ("192.0.2.3:80", 600)
+                ("192.0.2.2:80", 250),
+                ("192.0.2.3:80", 500)
             ])
         );
     }
@@ -563,9 +563,9 @@ mod tests {
             started,
             at(&[
                 ("[2001:db8::1]:80", 0),
-                ("192.0.2.1:80", 300),
-                ("[2001:db8::2]:80", 600),
-                ("192.0.2.2:80", 900)
+                ("192.0.2.1:80", 250),
+                ("[2001:db8::2]:80", 500),
+                ("192.0.2.2:80", 750)
             ])
         );
     }

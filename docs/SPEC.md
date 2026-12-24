@@ -79,7 +79,7 @@ A sandboxed process with no file access uses the stub with servers it is given.
 ### 4.2 TCP
 
 - Happy Eyeballs (RFC 8305): IPv6 and IPv4 addresses are tried in turn, the next
-  starting 300 ms after the last, or at once when one fails. The first to connect
+  starting 250 ms after the last, or at once when one fails. The first to connect
   wins and the others are closed.
 - Connecting has a deadline (default 30 s), from resolving the name to the last
   address or a proxy's answer. TCP keepalive is on (60 s), and Nagle's algorithm

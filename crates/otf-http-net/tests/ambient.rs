@@ -1,9 +1,10 @@
 //! No environment variable and no operating-system certificate store is read
-//! (docs/SPEC.md §1): only what the caller passes in counts.
+//! (docs/SPEC.md §1): only what the caller passes in counts. Nor does library
+//! code build a tokio runtime (D14 in docs/DECISIONS.md): it runs on the caller's.
 //!
 //! One test runs this binary again under an environment that names a proxy and,
 //! as the operating system's store, a CA that signed the server it connects to.
-//! The other reads the crate's source for ways to reach either.
+//! The others read every crate's source for ways to do any of these.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
@@ -116,40 +117,78 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-#[test]
-fn the_source_reads_no_environment_and_only_one_file() {
+/// Every line of code under `crates/*/src`, without its comment, and where it
+/// is. Tests inside `src` are held to the same rules.
+fn library_code() -> Vec<(String, String)> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
-    sources(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut files,
-    );
-    assert!(files.len() > 10, "the source was not found");
-    let mut reads = Vec::new();
+    for entry in std::fs::read_dir(crates).unwrap() {
+        sources(&entry.unwrap().path().join("src"), &mut files);
+    }
+    assert!(files.len() > 20, "the source was not found");
+    let mut lines = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
         for (i, line) in text.lines().enumerate() {
-            let code = line.split("//").next().unwrap();
-            for ambient in [
-                "env::",
-                "getenv",
-                "native_certs",
-                "platform_verifier",
-                "KeyLogFile",
-                "/etc/ssl",
-            ] {
-                assert!(
-                    !code.contains(ambient),
-                    "{}:{}: {line}",
-                    file.display(),
-                    i + 1
-                );
-            }
-            if code.contains("fs::") || code.contains("File::") {
-                reads.push(code.trim().to_string());
-            }
+            let code = line.split("//").next().unwrap().trim();
+            lines.push((format!("{}:{}", file.display(), i + 1), code.to_string()));
+        }
+    }
+    lines
+}
+
+#[test]
+fn the_source_reads_no_environment_and_only_one_file() {
+    let mut reads = Vec::new();
+    for (place, code) in library_code() {
+        for ambient in [
+            "env::",
+            "getenv",
+            "native_certs",
+            "platform_verifier",
+            "KeyLogFile",
+            "/etc/ssl",
+        ] {
+            assert!(!code.contains(ambient), "{place}: {code}");
+        }
+        if code.contains("fs::") || code.contains("File::") {
+            reads.push(code);
         }
     }
     // The name servers, and only when the caller asks for the system's.
     assert_eq!(reads.len(), 1, "{reads:?}");
     assert!(reads[0].contains("/etc/resolv.conf"), "{reads:?}");
+}
+
+/// Whether `code` makes a tokio runtime, or needs one of its own to run.
+fn builds_a_runtime(code: &str) -> bool {
+    [
+        "Runtime::new",
+        "tokio::runtime",
+        "new_current_thread",
+        "new_multi_thread",
+        "tokio::main",
+        "block_on(",
+    ]
+    .iter()
+    .any(|way| code.contains(way))
+}
+
+#[test]
+fn no_crate_builds_a_tokio_runtime() {
+    for (place, code) in library_code() {
+        assert!(!builds_a_runtime(&code), "{place}: {code}");
+    }
+    // The check sees the usual ways to build one, and not a task on the
+    // caller's.
+    for code in [
+        "let rt = tokio::runtime::Runtime::new()?;",
+        "use tokio::runtime::{Builder, Runtime};",
+        "let rt = Builder::new_current_thread().enable_all().build()?;",
+        "#[tokio::main]",
+        "handle.block_on(work)",
+    ] {
+        assert!(builds_a_runtime(code), "missed: {code}");
+    }
+    assert!(!builds_a_runtime("tokio::spawn(work);"));
 }
