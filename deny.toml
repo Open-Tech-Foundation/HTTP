@@ -1,0 +1,45 @@
+# cargo-deny: the supply-chain gate. Run as `tsr deny`.
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+# The project ships under Apache-2.0. A licence is added here when a dependency
+# first brings it, and only one already on ES-Runtime's allowlist, so nothing
+# we add can fail its gate.
+version = 2
+confidence-threshold = 0.9
+allow = ["Apache-2.0"]
+# Our own crates are not published yet; they carry the workspace licence.
+private = { ignore = false }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between our own crates carry a version, so they are not
+# wildcards.
+allow-wildcard-paths = true
+# Only these crates may be in the graph; any other fails, which is what keeps
+# out everything docs/DECISIONS.md rejects (hyper, h2, httparse, tungstenite,
+# flate2, brotli, the platform verifier). What these bring with them is listed
+# when a milestone first uses them, so each new crate is a reviewed line.
+allow = [
+    "otf-http-proto",
+    # D2: the only I/O dependency.
+    "tokio",
+    # D6: TLS.
+    "rustls",
+    "tokio-rustls",
+    "aws-lc-rs",
+    # D7: the bundled Mozilla roots.
+    "webpki-roots",
+    # D9: decompression.
+    "otf-compress",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

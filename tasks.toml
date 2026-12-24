@@ -1,0 +1,44 @@
+# tasks.toml — the workspace root anchor and config for `tsr`.
+# Docs: https://tsr.opentechf.org/docs
+#
+# Every command CI runs is a task here, so what runs on a machine and what runs
+# in a workflow cannot drift. CI installs tsr and calls `tsr <task>`.
+#
+#   tsr --list            what there is
+#   tsr ci                what a pull request must pass
+#   tsr <task> --dry-run  print the command, run nothing
+
+# Warnings are failures. The lint policy lives in the workspace manifest; this
+# makes it binding rather than advisory, locally exactly as in CI.
+[env]
+RUSTFLAGS = "-D warnings"
+
+[tasks.fmt]
+run = "cargo fmt --all --check"
+
+[tasks.clippy]
+run = "cargo clippy --workspace --all-targets"
+
+# Unit, integration and documentation tests.
+[tasks.test]
+run = "cargo test --workspace"
+
+# `missing_docs = "deny"` fails an undocumented public item; this also catches
+# broken intra-doc links.
+[tasks.doc]
+run = "cargo doc --workspace --no-deps"
+env = { RUSTDOCFLAGS = "-D warnings" }
+
+# The declared `rust-version` is a promise about consuming the library, so it
+# is checked without dev-dependencies.
+[tasks.msrv]
+run = "rustup toolchain install 1.98.1 --profile minimal && cargo +1.98.1 check --workspace"
+
+# Advisories, licences, sources, and the only crates allowed in (deny.toml).
+[tasks.deny]
+run = "cargo deny check"
+
+# What a pull request must pass, needing nothing beyond a Rust toolchain.
+# `msrv`, `deny` and `fuzz` need extra tools and run as their own CI jobs.
+[tasks.ci]
+deps = ["fmt", "clippy", "test", "doc"]

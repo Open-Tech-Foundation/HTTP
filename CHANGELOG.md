@@ -8,3 +8,4 @@ All notable changes to this project are recorded here. The format follows
 ### Added
 
 - The specification, decisions and plan for the project.
+- The workspace, its lint policy, the `tsr` tasks, the dependency gate and CI.

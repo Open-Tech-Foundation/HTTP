@@ -26,12 +26,12 @@ on the new crates is part of each "Done when".
 
 ## M0: Foundations
 
-- [ ] Licence (Apache-2.0), `README.md`, `AGENTS.md`, `CHANGELOG.md`
-- [ ] Workspace: edition 2024, `rust-version = "1.98.1"`, `unsafe_code = "forbid"`,
+- [x] Licence (Apache-2.0), `README.md`, `AGENTS.md`, `CHANGELOG.md`
+- [x] Workspace: edition 2024, `rust-version = "1.98.1"`, `unsafe_code = "forbid"`,
       the org's clippy and rustfmt settings
 - [ ] `tasks.toml` with `fmt`, `clippy`, `test`, `doc`, `deny`, `msrv`, `fuzz`
       and `ci`; CI runs `tsr ci`
-- [ ] `deny.toml` allowing only the dependencies of D2, D6, D7 and D9
+- [x] `deny.toml` allowing only the dependencies of D2, D6, D7 and D9
 - [x] Add `otf-http-*` to `../scripts/link-local.sh`, so ES-Runtime and the
       browser can build against this repository during a release round
 
