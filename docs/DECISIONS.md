@@ -87,11 +87,15 @@ build by mistake.
 ## D11: Moved code keeps its history and its tests
 2026-12-24. Code comes from ES-Runtime with its git history, fuzz targets,
 corpora and conformance scripts. Behaviour changes only through an entry here.
+- **Lint exception.** Moved code may keep indexing slices: the workspace's
+  `clippy::indexing_slicing` is allowed for a moved crate or module, because
+  rewriting working parsers risks more than it buys. Its fuzz targets hold that
+  no input makes an index panic. New code follows the lint.
+- **`git bisect`.** Imported commits hold ES-Runtime's files as they were and do
+  not build here, nor does the merge that brings them in. Skip them:
+  `git bisect skip 4577c32..d31a984` (M1: the 15 imported commits and their merge).
+
 *Rejected:* copying the files as a fresh start.
-
----
-
-## Proposed
 
 ## D12: Two resolvers, the caller's choice
 2026-12-24. Connections resolve names through the system resolver or the
@@ -101,6 +105,19 @@ browser's network process has no file access in its sandbox, so it needs the stu
 with name servers it is given.
 *Rejected:* only the system resolver, which a sandboxed process cannot use; only
 the stub, which would change ES-Runtime's behaviour on every connection.
+
+## D13: Test-only and fuzz-only crates
+2026-12-24. `serde_json` reads the hpack-test-case corpus in tests, and
+`libfuzzer-sys` runs the fuzz targets. Neither ever ships: `deny.toml` checks the
+graph without dev-dependencies and allows only the crates of D2, D6, D7 and D9
+in it, so either one reaching a published crate fails `tsr deny`.
+`deny-dev.toml` holds the tests and the fuzz targets to their own list.
+
+---
+
+## Proposed
+
+None.
 
 ---
 

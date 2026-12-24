@@ -10,17 +10,18 @@ pass. Tick a task in the same change that finishes it. Each milestone is one
 | Milestone | Result | Status |
 |---|---|---|
 | [M0](#m0-foundations) | Repository and checks | Done |
-| [M1](#m1-protocol-core) | `otf-http-proto`, moved with its history | Moved; ES-Runtime's switch and h11's cases are left |
+| [M1](#m1-protocol-core) | `otf-http-proto`, moved with its history | Done |
 | [M2](#m2-connecting) | `otf-http-net` | — |
 | [M3](#m3-client) | `otf-http-client`; the browser can load pages | — |
 | [M4](#m4-server) | `otf-http-server` | — |
+| [Switch](#es-runtime-switches) | ES-Runtime runs on the four crates | — |
 | [M5](#m5-first-release) | First release, in the org's release round | — |
 | [Later](#later) | HTTP/3 and the open questions | — |
 
-**ES-Runtime switches over at the end of M1, M3 and M4.** That work is done in
-the ES-Runtime repository by its own maintainers; this repository only provides
-the crates and says what changed. ES-Runtime's whole test suite passing unchanged
-on the new crates is part of each "Done when".
+**ES-Runtime switches over once, after M4.** That work is done in the ES-Runtime
+repository by its own maintainers; this repository only provides the crates and
+says what changed. What has to hold then is in
+[ES-Runtime switches](#es-runtime-switches).
 
 ---
 
@@ -47,13 +48,10 @@ on the new crates is part of each "Done when".
 - [x] Move the corpus scripts and vendored cases: llhttp,
       `scripts/fetch-hpack-test-case.sh`, `scripts/gen-hpack-tables.py`, RFC 7541
       Appendix C
-- [ ] h11's test cases: ES-Runtime planned them but never vendored them, so there
-      was nothing to move
 - [x] Public API documented; no ES-Runtime names left in it
 
 **Done when:** every test and corpus case that passed in ES-Runtime passes here
-unchanged; every fuzz target runs with a reach of at least 20%; ES-Runtime builds
-and passes its suite on `otf-http-proto` through the local link.
+unchanged; every fuzz target runs with a reach of at least 20%.
 
 ## M2: Connecting
 
@@ -86,10 +84,8 @@ or operating-system store is read anywhere (a test checks).
 - [ ] Benchmarks: a committed script comparing against ES-Runtime's current
       client, with the same requests
 
-**Done when:** ES-Runtime's `fetch`, `WebSocket`, telemetry exporter and esdev
-downloads run on these crates with their whole test suite passing unchanged, and
-the benchmark shows no regression; the browser's network process can fetch a page
-over HTTPS.
+**Done when:** the benchmark shows no regression, and the browser's network
+process can fetch a page over HTTPS.
 
 ## M4: Server
 
@@ -101,8 +97,19 @@ over HTTPS.
 - [ ] `scripts/h2spec.sh` and `scripts/autobahn.sh` moved here
 
 **Done when:** h2spec passes every case over TLS; Autobahn is clean for client
-and server; ES-Runtime's server runs on this crate with its suite passing and its
-server benchmarks showing no regression.
+and server.
+
+## ES-Runtime switches
+
+After M4, in one step, by ES-Runtime's maintainers, through the local link.
+
+- [ ] A list of the four crates' public APIs and of every behaviour that differs
+      from the code they replace, each with its entry in
+      [DECISIONS.md](DECISIONS.md)
+
+**Done when:** ES-Runtime builds on the four crates and passes its whole test
+suite unchanged: `fetch`, `WebSocket`, the telemetry exporter, esdev's downloads
+and the server; its server benchmarks show no regression.
 
 ## M5: First release
 

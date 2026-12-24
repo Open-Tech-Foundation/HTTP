@@ -191,7 +191,7 @@ credential. Callers map them to their own codes.
 
 | Area | Checked with |
 |---|---|
-| HTTP/1.1 parsing | llhttp's test cases, h11's tests |
+| HTTP/1.1 parsing | llhttp's test cases |
 | HPACK | RFC 7541 Appendix C, the hpack-test-case corpus |
 | HTTP/2 | h2spec, all cases over TLS |
 | WebSocket | the Autobahn test suite |

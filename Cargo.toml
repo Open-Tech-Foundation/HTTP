@@ -16,7 +16,7 @@ repository = "https://github.com/Open-Tech-Foundation/HTTP"
 authors = ["Open Tech Foundation <https://opentechf.org> and its contributors"]
 
 [workspace.dependencies]
-# Test-only: reads the hpack-test-case corpus.
+# Test-only: reads the hpack-test-case corpus (D13).
 serde_json = "1.0.157"
 
 [workspace.lints.rust]

@@ -34,9 +34,10 @@ env = { RUSTDOCFLAGS = "-D warnings" }
 [tasks.msrv]
 run = "rustup toolchain install 1.98.1 --profile minimal && cargo +1.98.1 check --workspace"
 
-# Advisories, licences, sources, and the only crates allowed in (deny.toml).
+# Advisories, licences, sources, and the only crates allowed to ship (deny.toml).
+# Then the same, looser, for what never ships: tests and fuzz targets.
 [tasks.deny]
-run = "cargo deny check"
+run = "cargo deny check && cargo deny check --config deny-dev.toml && cargo deny --manifest-path fuzz/Cargo.toml check --config deny-dev.toml"
 
 # Fetches the whole hpack-test-case corpus (about 70 MB, ignored by git) at the
 # vendored revision.

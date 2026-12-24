@@ -1,4 +1,8 @@
-# cargo-deny: the supply-chain gate. Run as `tsr deny`.
+# cargo-deny: the supply-chain gate for what ships. Run as `tsr deny`.
+# Dev-dependencies and the fuzz targets are held to deny-dev.toml instead.
+
+[graph]
+exclude-dev = true
 
 [advisories]
 version = 2
@@ -22,20 +26,11 @@ wildcards = "deny"
 # wildcards.
 allow-wildcard-paths = true
 # Only these crates may be in the graph; any other fails, which is what keeps
-# out everything docs/DECISIONS.md rejects (hyper, h2, httparse, tungstenite,
+# out the test-only crates (D13) and everything docs/DECISIONS.md rejects (hyper, h2, httparse, tungstenite,
 # flate2, brotli, the platform verifier). What these bring with them is listed
 # when a milestone first uses them, so each new crate is a reviewed line.
 allow = [
     "otf-http-proto",
-    # D11: reads the hpack-test-case corpus, in tests only; the crate came with
-    # it from ES-Runtime. The rest are what it brings.
-    "serde_json",
-    "serde",
-    "serde_core",
-    "serde_derive",
-    "itoa",
-    "memchr",
-    "zmij",
     # D2: the only I/O dependency.
     "tokio",
     # D6: TLS.

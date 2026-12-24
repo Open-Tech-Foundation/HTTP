@@ -17,3 +17,5 @@ All notable changes to this project are recorded here. The format follows
 - Fuzz targets for every parser, moved from ES-Runtime. Each reports how many of
   its inputs reach what it tests, and fails under 20%; five now also write
   well-formed messages, since blind mutation rarely got past the first check.
+- `tsr deny` checks what ships apart from what only tests and fuzz targets use,
+  so a test-only crate cannot reach a published one.
