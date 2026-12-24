@@ -1,0 +1,199 @@
+# OTF HTTP — Specification
+
+**What** the project does. Why is in [DECISIONS.md](DECISIONS.md), and when in
+[PLAN.md](PLAN.md).
+
+Status: **draft.** The code exists in ES-Runtime today and moves here milestone by
+milestone. Where this spec and ES-Runtime's current behaviour differ, the
+difference is a decision to record, not a silent change.
+
+---
+
+## 1. Scope
+
+HTTP transport for clients and servers, in pure Rust: HTTP/1.1, HTTP/2 and
+WebSocket, the connecting under them (name resolution, TCP, proxies, TLS), and
+decompression of responses. HTTP/3 over QUIC is planned.
+
+**Users:** ES-Runtime (`fetch`, its server, `WebSocket`, the telemetry exporter,
+esdev) and the OTF Web Browser's network process. Anything else that needs an
+HTTP client or server can use it.
+
+**It is not:**
+- **Fetch.** No CORS, cookies, cache, mixed-content rules, referrer policy or
+  `User-Agent`. Those belong to the caller ([§5](#5-what-the-caller-decides)).
+- **A framework.** No routing, middleware, static files or sessions.
+- **Policy.** No permissions, no product error codes, no environment variables,
+  no operating-system certificate store.
+- **Legacy.** No HTTP/1.0, no TLS below 1.2 ([§3](#3-protocols)).
+
+## 2. Crates
+
+| Crate | Holds | Depends on |
+|---|---|---|
+| `otf-http-proto` | Sans-I/O state machines: header fields and dates, HTTP/1.1 (requests, responses, chunked coding), HTTP/2 (frames, HPACK, connection and streams), WebSocket framing. Later QUIC and HTTP/3 (QPACK) | nothing |
+| `otf-http-net` | Name resolution, TCP with Happy Eyeballs, proxies, TLS client and server configuration, the trust store | `tokio`, `rustls`, `tokio-rustls`, `webpki-roots` |
+| `otf-http-client` | Connection pools, requests over HTTP/1.1 and HTTP/2, redirects, decompression, the WebSocket client | `-proto`, `-net`, `otf-compress` |
+| `otf-http-server` | Server connections over HTTP/1.1 and HTTP/2, protocol choice, WebSocket upgrades | `-proto`, `-net` |
+
+- Every crate forbids `unsafe`.
+- `-proto` has no I/O and no dependencies; it is fed bytes and returns events and
+  bytes to send.
+- The browser does not need `-server`, and nothing in `-client` depends on it.
+
+## 3. Protocols
+
+| Protocol | Detail |
+|---|---|
+| **HTTP/1.1** | RFC 9112. A server answers an HTTP/1.0 request with `505`. Chunked coding both ways; chunk extensions are limited and ignored |
+| **HTTP/2** | RFC 9113 and HPACK (RFC 7541). Over TLS through ALPN `h2`; in cleartext only by prior knowledge (the connection preface), never by `Upgrade: h2c` |
+| **WebSocket** | RFC 6455, client and server, over HTTP/1.1. Not yet: `permessage-deflate` (RFC 7692), WebSocket over HTTP/2 (RFC 8441) |
+| **TLS** | 1.3 and 1.2 for clients; servers 1.3 only by default ([§4.4](#44-tls)) |
+| **HTTP/3** | Planned: QUIC (RFC 9000, 9001) and HTTP/3 (RFC 9114, QPACK RFC 9204) |
+
+Header fields are checked as the RFCs require: names and values with forbidden
+bytes are errors, never passed on. An authority containing `%` is refused.
+
+## 4. Connecting
+
+### 4.1 Name resolution
+
+The caller picks one of two resolvers:
+
+- **System:** the operating system's resolver (`getaddrinfo`).
+- **Stub:** the project's own stub resolver, asking name servers the caller gives
+  (or the system's configured ones). Each question has a random id and a fresh
+  port; a reply counts only if its id, question and source match. A truncated
+  reply is asked again over TCP. Every wait has a deadline. No search domains, no
+  cache.
+
+A sandboxed process with no file access uses the stub with servers it is given.
+
+### 4.2 TCP
+
+- Happy Eyeballs (RFC 8305): IPv6 and IPv4 addresses are tried in turn, the next
+  starting 300 ms after the last.
+- A connection attempt has a deadline (default 30 s). TCP keepalive is on (60 s).
+- The connect check ([§5](#5-what-the-caller-decides)) runs on every resolved
+  address before connecting, so a name that resolves to a forbidden address is
+  refused even if another of its addresses is allowed.
+
+### 4.3 Proxies
+
+- An `http:` target goes to an HTTP proxy in absolute form; any other target is
+  tunnelled with `CONNECT`, and its own TLS runs inside the tunnel.
+- Credentials come from the proxy URL's userinfo and leave only as a
+  `Proxy-Authorization` value. A proxy displays as `scheme://host:port`, never
+  with its credentials.
+- Which targets bypass the proxy is the caller's list.
+
+### 4.4 TLS
+
+- `rustls` with the `aws-lc-rs` provider.
+- **Profiles:**
+  - **Default:** clients offer TLS 1.3 and fall back to 1.2; servers speak 1.3
+    only. Key exchange prefers the hybrid X25519MLKEM768.
+  - **CNSA 2.0:** TLS 1.3 only both ways, ML-KEM-1024, AES-256-GCM with SHA-384,
+    ML-DSA-87 or P-384/RSA over SHA-384/512 signatures. A peer without these fails
+    the handshake.
+- **Trust:** one trust store, passed in by the caller: the bundled Mozilla roots
+  (`webpki-roots`) or exactly the certificates the caller lists. Certificate
+  revocation lists are given by the caller and checked offline; an outdated list
+  refuses. There is no way to skip verification.
+- **Client certificates** both ways (mutual TLS).
+- **Servers:** SNI, ALPN (`h2`, `http/1.1`), and a configuration the caller can
+  replace while running; each new connection takes the current one.
+
+## 5. What the caller decides
+
+Every choice that is policy comes from the caller, through options and hooks.
+The project has no defaults that reach outside the process on their own.
+
+| Hook or option | Called | ES-Runtime uses it for | The browser uses it for |
+|---|---|---|---|
+| **Connect check** | for each resolved address, before connecting | the host allowlist | no private or loopback addresses from internet pages |
+| **Redirect check** | for each redirect, with the old and new request | `fetch`'s `follow`, `manual` and `error` | the HTTPS upgrade and mixed-content rules |
+| **Trust store** | at connection setup | `--tls-ca`, `--tls-crl` | the bundled roots |
+| **Proxy** | at connection setup | `--proxy`, `--no-proxy` | none, or the user's setting |
+| **Resolver** | at connection setup | system | stub, with the servers it is given |
+| **Request headers** | per request | its `User-Agent` | its `User-Agent` |
+| **Content codings** | per request | which to decode | which to decode |
+| **Limits** | per client, server or request | [§8](#8-limits) | [§8](#8-limits) |
+| **Cancellation** | at any time | `AbortSignal` | navigation away |
+
+## 6. Client
+
+- **Pools:** one per origin and TLS configuration. Idle connections close after
+  90 s; at most 1,024 idle per origin.
+- **HTTP/2:** one connection attempt per origin at a time; requests share it up
+  to the server's stream limit.
+- **Retries:** only idempotent requests, on a fresh connection, and only when a
+  pooled connection turns out to be closed before any response byte, or an
+  HTTP/2 `GOAWAY` covers the stream (RFC 9113 §8.7).
+- **Redirects:** at most 20 by default. Moving to another origin drops
+  `Authorization`, `Cookie`, `Cookie2` and `Proxy-Authorization`; `303`, and `301`/`302` for
+  `POST`, change the method to `GET` and drop the body. The redirect check
+  decides each one.
+- **Decompression:** `gzip` (and `x-gzip`), `deflate`, `br` and `zstd`, through
+  `otf-compress`, each with a limit on output ([§8](#8-limits)).
+- **Bodies** stream both ways; a response body is a stream of byte chunks.
+- **WebSocket client:** over HTTP/1.1, through the same connecting and proxies.
+
+## 7. Server
+
+- **Protocol choice:** ALPN on TLS connections; the HTTP/2 preface on cleartext
+  ones; HTTP/1.1 otherwise.
+- **HTTP/2 protections:**
+  - streams reset while the application still holds them are counted (Rapid
+    Reset);
+  - at most 64 `CONTINUATION` frames per header block;
+  - at most 100 empty frames in a row;
+  - at most 1 MiB of output queued per connection before reading stops.
+- **WebSocket:** upgrades from HTTP/1.1, with a maximum message size and a
+  maximum of buffered outgoing bytes.
+- The application sees requests and writes responses as streams; the project
+  never buffers a whole body unless a limit says so.
+
+## 8. Limits
+
+Every limit has a default and an option. Going over one is an error with its own
+kind ([§9](#9-errors)), never a panic and never a silent cut.
+
+| Limit | Applies to |
+|---|---|
+| Header block size and field count | both |
+| Body size | both, when the caller sets one |
+| Decompressed size | client |
+| Streams per HTTP/2 connection | both |
+| Idle, connect, header and body deadlines | both |
+| WebSocket message size and buffered bytes | both |
+| Redirects | client |
+
+## 9. Errors
+
+Each crate returns its own error type, with a kind the caller can match:
+
+| Kind | Example |
+|---|---|
+| Resolve | a name with no addresses |
+| Connect | refused, unreachable, timed out |
+| Denied | a connect or redirect check said no |
+| Tls | handshake failed, certificate not trusted, revoked |
+| Proxy | the proxy refused the tunnel |
+| Protocol | malformed bytes from the peer |
+| Limit | a limit in §8 was passed |
+| Cancelled | the caller cancelled |
+
+Errors carry what failed and where (the origin, the address, the limit), never a
+credential. Callers map them to their own codes.
+
+## 10. Conformance
+
+| Area | Checked with |
+|---|---|
+| HTTP/1.1 parsing | llhttp's test cases, h11's tests |
+| HPACK | RFC 7541 Appendix C, the hpack-test-case corpus |
+| HTTP/2 | h2spec, all cases over TLS |
+| WebSocket | the Autobahn test suite |
+| Every parser | a fuzz target |
+| HTTP/3 (later) | h3spec, the QUIC interop runner, RFC 9001 Appendix A |

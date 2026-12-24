@@ -1,0 +1,117 @@
+# OTF HTTP — Plan
+
+What gets built, in what order, and how we know it is done. Behaviour is in
+[SPEC.md](SPEC.md) and is not repeated here.
+
+No time estimates. Work is ordered tasks; a milestone is done when its checks
+pass. Tick a task in the same change that finishes it. Each milestone is one
+`feat/` branch.
+
+| Milestone | Result | Status |
+|---|---|---|
+| [M0](#m0-foundations) | Repository and checks | — |
+| [M1](#m1-protocol-core) | `otf-http-proto`, moved with its history | — |
+| [M2](#m2-connecting) | `otf-http-net` | — |
+| [M3](#m3-client) | `otf-http-client`; the browser can load pages | — |
+| [M4](#m4-server) | `otf-http-server` | — |
+| [M5](#m5-first-release) | First release, in the org's release round | — |
+| [Later](#later) | HTTP/3 and the open questions | — |
+
+**ES-Runtime switches over at the end of M1, M3 and M4.** That work is done in
+the ES-Runtime repository by its own maintainers; this repository only provides
+the crates and says what changed. ES-Runtime's whole test suite passing unchanged
+on the new crates is part of each "Done when".
+
+---
+
+## M0: Foundations
+
+- [ ] Licence (Apache-2.0), `README.md`, `AGENTS.md`, `CHANGELOG.md`
+- [ ] Workspace: edition 2024, `rust-version = "1.98.1"`, `unsafe_code = "forbid"`,
+      the org's clippy and rustfmt settings
+- [ ] `tasks.toml` with `fmt`, `clippy`, `test`, `doc`, `deny`, `msrv`, `fuzz`
+      and `ci`; CI runs `tsr ci`
+- [ ] `deny.toml` allowing only the dependencies of D2, D6, D7 and D9
+- [x] Add `otf-http-*` to `../scripts/link-local.sh`, so ES-Runtime and the
+      browser can build against this repository during a release round
+
+**Done when:** `tsr ci` passes on an empty workspace.
+
+## M1: Protocol core
+
+- [ ] Move ES-Runtime's `crates/http` (`es-runtime-http`) to
+      `crates/otf-http-proto` **with its git history**, renamed
+- [ ] Move its fuzz targets (`http_h1_request`, `http_h1_response`,
+      `http_h1_chunked`, `hpack`, `h2_frame`, `h2_server`, `ws_frame`) with their
+      seeds, and report each target's reach
+- [ ] Move the corpus scripts and vendored cases: llhttp, h11,
+      `scripts/fetch-hpack-test-case.sh`, `scripts/gen-hpack-tables.py`, RFC 7541
+      Appendix C
+- [ ] Public API documented; no ES-Runtime names left in it
+
+**Done when:** every test and corpus case that passed in ES-Runtime passes here
+unchanged; every fuzz target runs with a reach of at least 20%; ES-Runtime builds
+and passes its suite on `otf-http-proto` through the local link.
+
+## M2: Connecting
+
+- [ ] Name resolution: the system resolver, and the stub resolver moved from
+      ES-Runtime's `dns` module with its `dns` fuzz target (SPEC §4.1; D12 must be
+      accepted first)
+- [ ] TCP with Happy Eyeballs, from ES-Runtime's `tcp_connect.rs`
+- [ ] Proxies, from `proxy.rs`
+- [ ] TLS: client and server configuration, the two profiles, mutual TLS,
+      revocation lists, from `tls.rs`, `tls_profile.rs` and `tls_facts.rs`
+- [ ] The trust store type and the bundled roots, from `trust.rs`; loading from
+      files and flags stays in ES-Runtime
+- [ ] The connect check runs per resolved address (D4), with tests for a name
+      resolving to one allowed and one forbidden address
+- [ ] Its own error type (SPEC §9)
+
+**Done when:** each moved module's tests pass here; TLS handshakes are tested in
+both profiles, with mutual TLS and a revoked certificate; no environment variable
+or operating-system store is read anywhere (a test checks).
+
+## M3: Client
+
+- [ ] Pools and connection choice, from `client/select.rs`
+- [ ] Requests over HTTP/1.1 and HTTP/2, from `client/h1.rs` and `client/h2.rs`
+- [ ] Redirects with the redirect check, and the header stripping of SPEC §6
+- [ ] Decompression through `otf-compress`: gzip, deflate, Brotli, and Zstandard
+      (new), each with an output limit and a test for a decompression bomb
+- [ ] The WebSocket client, from `ws_conn.rs` and ES-Runtime's client handshake
+- [ ] An example that fetches a page with only `-net` and `-client`
+- [ ] Benchmarks: a committed script comparing against ES-Runtime's current
+      client, with the same requests
+
+**Done when:** ES-Runtime's `fetch`, `WebSocket`, telemetry exporter and esdev
+downloads run on these crates with their whole test suite passing unchanged, and
+the benchmark shows no regression; the browser's network process can fetch a page
+over HTTPS.
+
+## M4: Server
+
+- [ ] HTTP/1.1 and HTTP/2 connections, from `h1_conn.rs` and `h2_conn.rs`
+- [ ] Protocol choice by ALPN and preface, from `prefixed.rs` and ES-Runtime's
+      `serve_connection`
+- [ ] WebSocket upgrades, from `ws_conn.rs`
+- [ ] A TLS configuration the caller can replace while running
+- [ ] `scripts/h2spec.sh` and `scripts/autobahn.sh` moved here
+
+**Done when:** h2spec passes every case over TLS; Autobahn is clean for client
+and server; ES-Runtime's server runs on this crate with its suite passing and its
+server benchmarks showing no regression.
+
+## M5: First release
+
+- [ ] `0.1.0` of the four crates in the org's release round, after its sibling
+      dependencies (`otf-compress`) and before ES-Runtime
+- [ ] ES-Runtime removes `crates/http` and the moved modules
+
+**Done when:** the crates are on crates.io and ES-Runtime depends on them from
+there.
+
+## Later
+
+- QUIC and HTTP/3 (SPEC §3), for both users
+- The open questions in [DECISIONS.md](DECISIONS.md#open-questions)
