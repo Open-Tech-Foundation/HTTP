@@ -2,7 +2,12 @@
 # are in docs/SPEC.md §2.
 [workspace]
 resolver = "3"
-members = ["crates/otf-http-client", "crates/otf-http-net", "crates/otf-http-proto"]
+members = [
+    "crates/otf-http-client",
+    "crates/otf-http-net",
+    "crates/otf-http-proto",
+    "crates/otf-http-ws",
+]
 # cargo-fuzz needs its own workspace: it builds with sanitizer flags on nightly.
 exclude = ["fuzz"]
 
@@ -17,6 +22,7 @@ authors = ["Open Tech Foundation <https://opentechf.org> and its contributors"]
 
 [workspace.dependencies]
 otf-http-net = { path = "crates/otf-http-net", version = "0.1.0" }
+otf-http-ws = { path = "crates/otf-http-ws", version = "0.1.0" }
 otf-http-proto = { path = "crates/otf-http-proto", version = "0.1.0" }
 # Decompression (D9): the codings HTTP uses, and no others.
 otf-compress = { version = "0.3", default-features = false, features = ["brotli", "gzip", "zstd"] }

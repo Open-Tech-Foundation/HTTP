@@ -369,10 +369,8 @@ fn percent_decode(text: &str) -> Vec<u8> {
     out
 }
 
-/// Base64 as RFC 4648 §4 has it, padded: what `Basic` credentials and the
-/// WebSocket handshake's keys are written in.
-#[must_use]
-pub fn base64(bytes: &[u8]) -> String {
+/// Base64 as RFC 4648 §4 has it, padded: what `Basic` credentials are written in.
+fn base64(bytes: &[u8]) -> String {
     let digit = |six: u32| {
         char::from(match (six & 63) as u8 {
             n @ 0..=25 => b'A' + n,

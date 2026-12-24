@@ -39,7 +39,7 @@ mod test_proxy;
 
 pub use dns::{Record, RecordType, StubResolver};
 pub use error::{Error, ErrorKind};
-pub use proxy::{BoxWire, Proxies, ProxyServer, Wire, base64};
+pub use proxy::{BoxWire, Proxies, ProxyServer, Wire};
 pub use tcp_connect::{Attempt, Connector, Purpose, Resolver};
 pub use tls::{ServerTls, ServerTlsMaterial, ServerTlsUpdate};
 pub use tls_facts::{TlsFacts, tls_facts};

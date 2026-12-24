@@ -10,7 +10,7 @@
 //!   once its head arrives; the body is a stream.
 //! - [`Redirect`] is what the caller's redirect check is asked about, and
 //!   [`Decision`] is its answer.
-//! - [`Client::websocket`] opens a [`WebSocket`].
+//! - [`Client::websocket`] opens a [`WebSocket`](ws::WebSocket).
 //!
 //! Dropping any of the futures and bodies here cancels what it was doing. A
 //! client works inside the caller's tokio runtime and never builds one.
@@ -39,7 +39,7 @@ mod h2;
 mod select;
 mod target;
 mod types;
-mod ws;
+mod websocket;
 
 #[cfg(test)]
 mod test_h2;
@@ -66,14 +66,13 @@ pub use target::Target;
 pub use types::{
     HeaderMap, HeaderName, HeaderValue, InvalidHttp, Method, StatusCode, Version, header,
 };
-pub use ws::{
-    MAX_BUFFERED, Message, WebSocket, WebSocketReceiver, WebSocketRequest, WebSocketSender,
-};
+pub use websocket::{OpenWebSocket, WebSocketRequest, open_websocket};
 
 // The versions this crate's types come from, for callers that name them.
 pub use bytes;
 pub use otf_http_net as net;
 pub use otf_http_proto as proto;
+pub use otf_http_ws as ws;
 
 /// The readers of outside bytes, for the fuzz targets only.
 #[cfg(fuzzing)]

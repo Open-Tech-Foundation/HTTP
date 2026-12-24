@@ -1,0 +1,23 @@
+//! One WebSocket connection (RFC 6455) after its opening handshake, for either
+//! side, on any tokio stream.
+//!
+//! - [`WebSocket`] is the connection, used by one task or
+//!   [split](WebSocket::split) between a sender and a receiver.
+//! - [`accept_key`] and [`new_key`] are the two values a handshake proves itself
+//!   with. The handshake itself belongs to whoever speaks HTTP:
+//!   `otf-http-client` and `otf-http-server`.
+//!
+//! The limits on a frame and on a message are the caller's, and so is the bound
+//! on what waits for a peer that does not read. A connection works inside the
+//! caller's tokio runtime and never builds one.
+
+#![forbid(unsafe_code)]
+
+mod conn;
+mod error;
+mod key;
+
+pub use conn::{MAX_BUFFERED, Message, WebSocket, WebSocketReceiver, WebSocketSender};
+pub use error::{Error, ErrorKind};
+pub use key::{accept_key, new_key};
+pub use otf_http_proto::ws::{Limits, Role};

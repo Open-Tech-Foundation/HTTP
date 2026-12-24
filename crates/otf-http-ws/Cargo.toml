@@ -1,0 +1,24 @@
+[package]
+name = "otf-http-ws"
+description = "One WebSocket connection (RFC 6455) after its handshake, client or server, on any tokio stream."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+otf-http-proto.workspace = true
+# Masks, and the handshake's keys (D19).
+aws-lc-rs.workspace = true
+futures-util.workspace = true
+# `rt` is for a split connection's task on the caller's runtime; this crate
+# builds none (D14).
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

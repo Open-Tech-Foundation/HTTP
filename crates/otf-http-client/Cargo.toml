@@ -12,7 +12,7 @@ authors.workspace = true
 otf-compress.workspace = true
 otf-http-net.workspace = true
 otf-http-proto.workspace = true
-aws-lc-rs.workspace = true
+otf-http-ws.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 # `rt` is for tasks on the caller's runtime; this crate builds none (D14).

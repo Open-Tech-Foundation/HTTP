@@ -28,6 +28,9 @@ All notable changes to this project are recorded here. The format follows
   redirect check decides each redirect and resolves its `Location`; `gzip`,
   `deflate`, `br` and now `zstd` bodies are decoded with a limit on output. What
   differs from ES-Runtime's code is in D17 and D18 of `docs/DECISIONS.md`.
+- `otf-http-ws`: the WebSocket connection, split out of `otf-http-client` so that
+  the server can share it. `Client::websocket` now returns it with the subprotocol
+  and the TLS facts beside it.
 - An example that fetches a page, and `tsr bench:client`, which compares the client
   with ES-Runtime's.
 - A fuzz target for decoding response bodies.

@@ -14,7 +14,7 @@ pass. Tick a task in the same change that finishes it. Each milestone is one
 | [M2](#m2-connecting) | `otf-http-net` | Done |
 | [M3](#m3-client) | `otf-http-client`; the browser can load pages | — |
 | [M4](#m4-server) | `otf-http-server` | — |
-| [Switch](#es-runtime-switches) | ES-Runtime runs on the four crates | — |
+| [Switch](#es-runtime-switches) | ES-Runtime runs on the five crates | — |
 | [M5](#m5-first-release) | First release, in the org's release round | — |
 | [Later](#later) | HTTP/3 and the open questions | — |
 
@@ -92,8 +92,9 @@ process can fetch a page over HTTPS.
 - [ ] HTTP/1.1 and HTTP/2 connections, from `h1_conn.rs` and `h2_conn.rs`
 - [ ] Protocol choice by ALPN and preface, from `prefixed.rs` and ES-Runtime's
       `serve_connection`
-- [ ] WebSocket upgrades, from `ws_conn.rs` (first decide Q4 in
-      [DECISIONS.md](DECISIONS.md))
+- [x] `otf-http-ws`: the WebSocket connection both sides share, moved out of
+      `otf-http-client` (D10)
+- [ ] WebSocket upgrades, from `ws_conn.rs`
 - [ ] A TLS configuration the caller can replace while running
 - [ ] Choosing a certificate by SNI: several certificates per server (SPEC §4.4)
 - [ ] `scripts/h2spec.sh` and `scripts/autobahn.sh` moved here
@@ -105,17 +106,17 @@ and server.
 
 After M4, in one step, by ES-Runtime's maintainers, through the local link.
 
-- [ ] A list of the four crates' public APIs and of every behaviour that differs
+- [ ] A list of the five crates' public APIs and of every behaviour that differs
       from the code they replace, each with its entry in
       [DECISIONS.md](DECISIONS.md)
 
-**Done when:** ES-Runtime builds on the four crates and passes its whole test
+**Done when:** ES-Runtime builds on the five crates and passes its whole test
 suite unchanged: `fetch`, `WebSocket`, the telemetry exporter, esdev's downloads
 and the server; its server benchmarks show no regression.
 
 ## M5: First release
 
-- [ ] `0.1.0` of the four crates in the org's release round, after its sibling
+- [ ] `0.1.0` of the five crates in the org's release round, after its sibling
       dependencies (`otf-compress`) and before ES-Runtime
 - [ ] ES-Runtime removes `crates/http` and the moved modules
 

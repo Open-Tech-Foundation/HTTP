@@ -21,7 +21,7 @@ use crate::conn::{Dialer, connector};
 use crate::decode::{Codings, Decoded, MAX_DECODED};
 use crate::error::BoxError;
 use crate::select::{Answer, Exchange, Frame, Pool, ResponseStream, send};
-use crate::ws::{WebSocket, WebSocketRequest};
+use crate::websocket::{OpenWebSocket, WebSocketRequest, open_websocket};
 use crate::{
     Error, ErrorKind, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Target, Version,
     header,
@@ -438,14 +438,14 @@ impl Client {
     /// # Errors
     /// What connecting fails with, and [`ErrorKind::Protocol`] when the server
     /// does not answer with the handshake RFC 6455 §4.1 requires.
-    pub async fn websocket(&self, request: WebSocketRequest) -> Result<WebSocket, Error> {
+    pub async fn websocket(&self, request: WebSocketRequest) -> Result<OpenWebSocket, Error> {
         let conn = self
             .dialer
             .connect_websocket(&request.target.origin)
             .await?;
         let tls = conn.tls();
         let wire: otf_http_net::BoxWire = Box::new(conn);
-        let opening = WebSocket::connect(wire, request);
+        let opening = open_websocket(wire, request);
         let opened = match self.pool.limits.head {
             Some(wait) => tokio::time::timeout(wait, opening)
                 .await
@@ -458,7 +458,7 @@ impl Client {
                 }),
             None => opening.await,
         };
-        Ok(opened?.with_tls(tls))
+        Ok(OpenWebSocket { tls, ..opened? })
     }
 
     /// One request to `target`'s origin, on a pooled or new connection.

@@ -13,7 +13,8 @@ Browser.
 |---|---|
 | `otf-http-proto` | HTTP/1.1, HTTP/2 (HPACK) and WebSocket state machines. No I/O, no dependencies |
 | `otf-http-net` | Connecting: name resolution, Happy Eyeballs, proxies, TLS and its trust store |
-| `otf-http-client` | Connection pools, requests over HTTP/1.1 and HTTP/2, decompression, the WebSocket client |
+| `otf-http-ws` | One WebSocket connection, client or server, on any stream |
+| `otf-http-client` | Connection pools, requests over HTTP/1.1 and HTTP/2, redirects, decompression, opening a WebSocket |
 | `otf-http-server` | HTTP/1.1, HTTP/2 and WebSocket connections for a server |
 
 What it does: [docs/SPEC.md](docs/SPEC.md). Why: [docs/DECISIONS.md](docs/DECISIONS.md).

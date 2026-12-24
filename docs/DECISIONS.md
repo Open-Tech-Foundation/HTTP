@@ -77,10 +77,15 @@ by prior knowledge, never through `Upgrade: h2c`.
 Brotli, Zstandard), each with an output limit.
 *Rejected:* flate2, async-compression and the brotli crate used directly.
 
-## D10: Four crates
-2026-12-24. `-proto`, `-net`, `-client` and `-server` (SPEC §2). The browser takes
-only what a client needs, and connecting is shared with ES-Runtime's
-`runtime:net`.
+## D10: Five crates
+2026-12-24; the fifth 2026-12-25. `-proto`, `-net`, `-ws`, `-client` and `-server`
+(SPEC §2). The browser takes only what a client needs, and connecting is shared
+with ES-Runtime's `runtime:net`.
+- **`-ws` answers Q4.** A WebSocket after its handshake is the same on both sides
+  but for masking, so client and server share one crate for it, on `-proto`'s
+  framing. Each keeps its own side of the handshake.
+- **`-net` stays connecting only:** `runtime:net` uses it for plain TCP.
+
 *Rejected:* one crate with features, which would let server code reach a client
 build by mistake.
 
@@ -174,7 +179,7 @@ it came from in these ways.
 
 ## D17: What otf-http-client depends on
 2026-12-25. Beside our own crates and `otf-compress` (D9): `tokio`; `bytes`, which
-tokio brings; `aws-lc-rs` (D6), for WebSocket's keys, masks and SHA-1; and
+tokio brings; `aws-lc-rs` (D6), for WebSocket's keys, masks and SHA-1 (in `-ws` since D19); and
 `futures-util` without its default features, for body streams and for waiting on
 many uploads in one task. That one brings three small crates.
 - **No `url`: the caller resolves.** A request's target comes already split, and
@@ -237,6 +242,16 @@ WebSocket handshake, which M4 moves.
 *Rejected:* 128 MiB for the decoded limit, ES-Runtime's request body default, which
 ordinary downloads pass; no default, against SPEC §8.
 
+## D19: What otf-http-ws depends on, and what moving it changed
+2026-12-25. `-proto`, `tokio`, `aws-lc-rs` for masks and the handshake's keys, and
+`futures-util` as in D17; not `-net`, so it works on any stream.
+- `WebSocket` is the connection alone, made with `WebSocket::new` from a stream
+  whose handshake is done, and has its own error type.
+- The client's `websocket` returns an `OpenWebSocket`: the connection, the
+  subprotocol and the TLS facts. `open_websocket` does the same on a stream the
+  caller connected. Both were on `WebSocket` in M3.
+- `-net` no longer exports its Base64; `-ws` has the one its keys need.
+
 ---
 
 ## Proposed
@@ -259,7 +274,4 @@ HTTP/3 is planned for both users. Does it come before or after the browser's
 first release?
 
 ## Q4: Where the WebSocket connection lives
-A WebSocket after its handshake is the same on both sides but for masking, and
-`otf-http-client` has the code for both roles. `otf-http-server` needs it in M4, and
-neither crate depends on the other (SPEC §2). Does it move down into `otf-http-net`,
-or into a fifth crate, or does the server get its own copy?
+Answered 2026-12-25: a fifth crate, `otf-http-ws` (D10).
