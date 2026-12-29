@@ -1,7 +1,7 @@
 //! One message to many WebSockets, and what that takes: `scripts/bench-ws-broadcast.sh`
 //! runs it and says what the columns are.
 //!
-//!   ws_broadcast <es|otf|copied> <connections> <broadcasts> <cpus for the peers>
+//!   ws_broadcast <shared|copied> <connections> <broadcasts> <cpus for the peers>
 //!   ws_broadcast peers <port> <connections>      (started by the first)
 //!
 //! `copied` is otf-http-ws with a copy of the message for each connection, which is
@@ -11,8 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use es_runtime_default_providers::SystemWebSocket;
-use es_runtime_providers::{WebSocketProvider, WsLimits, WsMessage, WsServeOptions, WsTimeouts};
 use futures_util::future::join_all;
 use otf_http_server::accept_websocket;
 use otf_http_server::ws::{Limits, MAX_BUFFERED, Message, WebSocketReceiver, WebSocketSender};
@@ -93,58 +91,31 @@ fn say_done() {
 }
 
 /// The server's side of every connection.
-enum Server {
-    EsRuntime(SystemWebSocket, Vec<u64>),
-    Otf {
-        senders: Vec<WebSocketSender>,
-        /// Kept, since a connection ends without its receiver.
-        _receivers: Vec<WebSocketReceiver>,
-        copy: bool,
-    },
+struct Server {
+    senders: Vec<WebSocketSender>,
+    /// Kept, since a connection ends without its receiver.
+    _receivers: Vec<WebSocketReceiver>,
+    copy: bool,
 }
 
 impl Server {
     async fn broadcast(&self, payload: Vec<u8>) {
-        match self {
-            Server::EsRuntime(sockets, ids) => {
-                let message = WsMessage::Binary(payload);
-                sockets.broadcast(ids.clone(), message).await.unwrap();
-            }
-            Server::Otf { senders, copy, .. } => {
-                let message = Message::Binary(payload.into());
-                let sends = senders.iter().map(|sender| {
-                    sender.send(match &message {
-                        Message::Binary(bytes) if *copy => Message::Binary(bytes.to_vec().into()),
-                        message => message.clone(),
-                    })
-                });
-                for sent in join_all(sends).await {
-                    sent.unwrap();
-                }
-            }
+        let message = Message::Binary(payload.into());
+        let sends = self.senders.iter().map(|sender| {
+            sender.send(match &message {
+                Message::Binary(bytes) if self.copy => Message::Binary(bytes.to_vec().into()),
+                message => message.clone(),
+            })
+        });
+        for sent in join_all(sends).await {
+            sent.unwrap();
         }
     }
 }
 
 async fn serve(which: &str, connections: usize, broadcasts: usize, cpus: &str) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut port = listener.local_addr().unwrap().port();
-    let mut es = None;
-    if which == "es" {
-        let sockets = SystemWebSocket::new();
-        let options = WsServeOptions {
-            host: "127.0.0.1".into(),
-            tls: None,
-            port: 0,
-            timeouts: WsTimeouts::default(),
-            max_connections: None,
-            max_connections_per_ip: None,
-            limits: WsLimits::default(),
-        };
-        let (id, info) = sockets.serve(options).await.unwrap();
-        port = info.local_port;
-        es = Some((sockets, id));
-    }
+    let port = listener.local_addr().unwrap().port();
     let mut child = std::process::Command::new("taskset")
         .args(["-c", cpus])
         .arg(std::env::current_exe().unwrap())
@@ -156,27 +127,23 @@ async fn serve(which: &str, connections: usize, broadcasts: usize, cpus: &str) {
     let (tell, mut done) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn(move || lines.map_while(Result::ok).all(|_| tell.send(()).is_ok()));
 
-    let server = if let Some((sockets, id)) = es {
-        let mut ids = Vec::new();
-        while ids.len() < connections {
-            ids.push(sockets.accept(id).await.unwrap().unwrap().0);
-        }
-        Server::EsRuntime(sockets, ids)
-    } else {
-        let (mut senders, mut receivers) = (Vec::new(), Vec::new());
-        while senders.len() < connections {
-            let (stream, _) = listener.accept().await.unwrap();
-            stream.set_nodelay(true).unwrap();
-            let socket = accept_websocket(stream, Limits::default()).await.unwrap();
-            let (sender, receiver) = socket.split(MAX_BUFFERED);
-            senders.push(sender);
-            receivers.push(receiver);
-        }
-        Server::Otf {
-            senders,
-            _receivers: receivers,
-            copy: which == "copied",
-        }
+    let (mut senders, mut receivers) = (Vec::new(), Vec::new());
+    while senders.len() < connections {
+        let (stream, _) = listener.accept().await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let socket = accept_websocket(stream, Limits::default()).await.unwrap();
+        let (sender, receiver) = socket.split(MAX_BUFFERED);
+        senders.push(sender);
+        receivers.push(receiver);
+    }
+    let server = Server {
+        senders,
+        _receivers: receivers,
+        copy: match which {
+            "shared" => false,
+            "copied" => true,
+            _ => panic!("shared or copied, not {which}"),
+        },
     };
     done.recv().await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;

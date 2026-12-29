@@ -41,8 +41,8 @@ All notable changes to this project are recorded here. The format follows
 - `WebSocket::split_undriven` gives the caller a split connection's task to run, so
   that a limit on connections or a tracing span can last as long as the connection.
   What of ES-Runtime's WebSocket code stays there is in D23.
-- `tsr bench:ws-broadcast` measures one message to 1,000 WebSockets against
-  ES-Runtime's broadcast, and refuses to run on a busy machine (D24).
+- `tsr bench:ws-broadcast` measures one message to 1,000 WebSockets, shared and
+  copied for each, and refuses to run on a busy machine (D24).
 - `otf-http-server`, moved from ES-Runtime with its history: HTTP/1.1 and HTTP/2
   connections on one port, streamed bodies both ways, and WebSocket upgrades. The
   caller listens, and takes requests from a channel. What differs from ES-Runtime's

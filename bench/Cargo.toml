@@ -1,4 +1,4 @@
-# Our client, server and WebSocket broadcast against ES-Runtime's: run as
+# Our client and server against ES-Runtime's, and our WebSocket broadcast: run as
 # `tsr bench:client`, `tsr bench:server` and `tsr bench:ws-broadcast`. Never published,
 # and not part of the workspace: it needs ../ES-Runtime, whose client brings the
 # whole runtime with it.

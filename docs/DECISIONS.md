@@ -386,8 +386,10 @@ HTTP, which has all three.
 ## D24: What the WebSocket broadcast benchmark compares
 2026-12-30. `tsr bench:ws-broadcast` sends one 16 KiB message to 1,000 connections and
 reports the time, the server's CPU time and its memory per broadcast.
-- **Against two others:** ES-Runtime's own broadcast, until it switches, and this
-  crate with a copy of the message per connection, which is what D21 saves.
+- **Shared against copied:** a clone of one message per connection, and a copy of it per
+  connection, which is what D21 saves. ES-Runtime's own broadcast was a third until it
+  switched to this crate (its `0193144e`). Its old code could still be compared at
+  `cc2d4b2a`, but that needs a second checkout of it to build, and decides nothing now.
 - **A broadcast ends** when every peer has the whole message, not when the sends
   return, which would leave out the writing.
 - **Only on an idle machine:** it fails when the load is 1 or more, rather than report

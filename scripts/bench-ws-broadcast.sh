@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# One 16 KiB WebSocket message sent to 1,000 connections, by ES-Runtime's broadcast
-# and by otf-http-ws. Linux only: memory and CPU time come from /proc. Needs
-# ../ES-Runtime and python3; the first build takes a few minutes and downloads V8.
+# One 16 KiB WebSocket message sent to 1,000 connections by otf-http-ws, shared and
+# copied. Linux only: memory and CPU time come from /proc. Needs python3, and
+# ../ES-Runtime, which bench/ depends on for the other benchmarks; the first build takes
+# a few minutes and downloads V8.
 #
-#   ES-Runtime  its own broadcast: one message, shared
-#   otf-http    a clone of one message for each connection
+#   shared      a clone of one message for each connection
 #   copied      the same with a copy for each, as before messages shared their payload
 #
 # The server has one thread on a core of its own, and the peers, in a process of
@@ -46,19 +46,19 @@ idle || { echo "bench-ws-broadcast.sh: the machine is busy: load $(load), needs 
 ulimit -n 4096
 cpus="$(nproc)"
 half=$((cpus / 2))
-echo "otf-http $(git describe --always --dirty), ES-Runtime $(git -C "$runtime" describe --always --dirty)"
+echo "otf-http $(git describe --always --dirty)"
 echo "$(rustc --version), load $(load), $cpus CPUs: one for the server, $((cpus - half)) for the peers"
 python3 -I - "$runs" "$half-$((cpus - 1))" <<'PY'
 import random, statistics, subprocess, sys
 
 runs, peers = int(sys.argv[1]), sys.argv[2]
-SERVERS = {"ES-Runtime": "es", "otf-http": "otf", "copied": "copied"}
+SERVERS = ["shared", "copied"]
 CONNECTIONS, BROADCASTS = 1000, 100
 taken = {name: [] for name in SERVERS}
 for _ in range(runs):
-    for name in random.sample(list(SERVERS), len(SERVERS)):
+    for name in random.sample(SERVERS, len(SERVERS)):
         out = subprocess.run(
-            ["taskset", "-c", "0", "target/release/ws_broadcast", SERVERS[name],
+            ["taskset", "-c", "0", "target/release/ws_broadcast", name,
              str(CONNECTIONS), str(BROADCASTS), peers],
             check=True, stdout=subprocess.PIPE, text=True,
         ).stdout
