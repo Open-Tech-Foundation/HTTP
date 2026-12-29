@@ -31,6 +31,16 @@ All notable changes to this project are recorded here. The format follows
 - `otf-http-ws`: the WebSocket connection, split out of `otf-http-client` so that
   the server can share it. `Client::websocket` now returns it with the subprotocol
   and the TLS facts beside it.
+- `otf-http-server`, moved from ES-Runtime with its history: HTTP/1.1 and HTTP/2
+  connections on one port, streamed bodies both ways, and WebSocket upgrades. The
+  caller listens, and takes requests from a channel. What differs from ES-Runtime's
+  code is in D20 of `docs/DECISIONS.md`.
+- Several certificates per TLS server, chosen by the name a client asks for (SNI)
+  and replaceable while it runs.
+- `tsr h2spec` and `tsr autobahn`, moved from ES-Runtime, run the HTTP/2 and
+  WebSocket conformance suites, in CI too.
+- `tsr bench:server`, which compares the server with ES-Runtime's.
+- A fuzz target for whole server connections.
 - An example that fetches a page, and `tsr bench:client`, which compares the client
   with ES-Runtime's.
 - A fuzz target for decoding response bodies.
@@ -40,3 +50,8 @@ All notable changes to this project are recorded here. The format follows
 - Fuzz targets for DNS responses and for a proxy's answer to `CONNECT`.
 - `tsr deny` checks what ships apart from what only tests and fuzz targets use,
   so a test-only crate cannot reach a published one.
+
+### Changed
+
+- `otf-http-client` needs `otf-compress` 0.4, the first release whose decoders can
+  refuse bytes after the end of a body.

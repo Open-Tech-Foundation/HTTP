@@ -45,6 +45,7 @@ allow = [
     "otf-http-net",
     "otf-http-client",
     "otf-http-ws",
+    "otf-http-server",
     # D2: the only I/O dependency, and what it brings.
     "tokio",
     "bytes",

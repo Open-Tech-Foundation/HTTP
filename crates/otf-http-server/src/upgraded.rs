@@ -1,35 +1,52 @@
 //! A stream with bytes in front of it: what was read from a connection before
 //! the code that will speak its protocol took it over.
 //!
-//! The server reads a connection's first bytes to choose HTTP/1.1 or HTTP/2,
-//! and an HTTP/1.1 connection that upgrades has read past its head; in both
-//! cases those bytes belong to whatever reads next, and this hands them over
-//! first.
+//! An HTTP/1.1 connection that upgrades may have read past its head. Those bytes
+//! belong to whatever reads next, and this hands them over first.
+
+// Moved code (D11): the prefix is sliced by a length taken from it.
+#![allow(clippy::indexing_slicing)]
 
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use otf_http_net::BoxWire;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// `inner`, read as `prefix` followed by whatever `inner` yields.
-pub(crate) struct Prefixed<S> {
+/// A connection that has left HTTP: the stream itself, with whatever the client
+/// had already sent past its request read first.
+pub struct Upgraded<S = BoxWire> {
     prefix: Vec<u8>,
     at: usize,
     inner: S,
 }
 
-impl<S> Prefixed<S> {
+impl<S> Upgraded<S> {
     pub(crate) fn new(inner: S, prefix: Vec<u8>) -> Self {
-        Prefixed {
+        Upgraded {
             prefix,
             at: 0,
             inner,
         }
     }
+
+    /// The stream, and what was read of it and not yet handed out.
+    #[must_use]
+    pub fn into_parts(self) -> (S, Vec<u8>) {
+        let mut unread = self.prefix;
+        unread.drain(..self.at);
+        (self.inner, unread)
+    }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+impl<S> std::fmt::Debug for Upgraded<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Upgraded").finish_non_exhaustive()
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Upgraded<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -50,7 +67,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Upgraded<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -82,13 +99,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::Prefixed;
+    use super::Upgraded;
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]
     async fn the_prefix_is_read_first_then_the_stream() {
         let inner: &[u8] = b" world";
-        let mut s = Prefixed::new(inner, b"hello".to_vec());
+        let mut s = Upgraded::new(inner, b"hello".to_vec());
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         assert_eq!(out, "hello world");
@@ -97,10 +114,13 @@ mod tests {
     #[tokio::test]
     async fn a_small_read_takes_the_prefix_in_pieces() {
         let inner: &[u8] = b"!";
-        let mut s = Prefixed::new(inner, b"abc".to_vec());
+        let mut s = Upgraded::new(inner, b"abc".to_vec());
         let mut two = [0u8; 2];
         assert_eq!(s.read(&mut two).await.unwrap(), 2);
         assert_eq!(&two, b"ab");
+        let (inner, unread) = s.into_parts();
+        assert_eq!(unread, b"c");
+        let mut s = Upgraded::new(inner, unread);
         let mut rest = Vec::new();
         s.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, b"c!");

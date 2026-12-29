@@ -12,8 +12,8 @@ pass. Tick a task in the same change that finishes it. Each milestone is one
 | [M0](#m0-foundations) | Repository and checks | Done |
 | [M1](#m1-protocol-core) | `otf-http-proto`, moved with its history | Done |
 | [M2](#m2-connecting) | `otf-http-net` | Done |
-| [M3](#m3-client) | `otf-http-client`; the browser can load pages | — |
-| [M4](#m4-server) | `otf-http-server` | — |
+| [M3](#m3-client) | `otf-http-client`; the browser can load pages | Done |
+| [M4](#m4-server) | `otf-http-server` | Done |
 | [Switch](#es-runtime-switches) | ES-Runtime runs on the five crates | — |
 | [M5](#m5-first-release) | First release, in the org's release round | — |
 | [Later](#later) | HTTP/3 and the open questions | — |
@@ -89,15 +89,19 @@ process can fetch a page over HTTPS.
 
 ## M4: Server
 
-- [ ] HTTP/1.1 and HTTP/2 connections, from `h1_conn.rs` and `h2_conn.rs`
-- [ ] Protocol choice by ALPN and preface, from `prefixed.rs` and ES-Runtime's
+- [x] HTTP/1.1 and HTTP/2 connections, from `h1_conn.rs` and `h2_conn.rs`
+- [x] Protocol choice by ALPN and preface, from `prefixed.rs` and ES-Runtime's
       `serve_connection`
 - [x] `otf-http-ws`: the WebSocket connection both sides share, moved out of
       `otf-http-client` (D10)
-- [ ] WebSocket upgrades, from `ws_conn.rs`
-- [ ] A TLS configuration the caller can replace while running
-- [ ] Choosing a certificate by SNI: several certificates per server (SPEC §4.4)
-- [ ] `scripts/h2spec.sh` and `scripts/autobahn.sh` moved here
+- [x] WebSocket upgrades, from `ws_conn.rs`
+- [x] A TLS configuration the caller can replace while running
+- [x] Choosing a certificate by SNI: several certificates per server (SPEC §4.4)
+- [x] `scripts/h2spec.sh` and `scripts/autobahn.sh` moved here (`tsr h2spec`,
+      `tsr autobahn`)
+- [x] Benchmarks: a committed script comparing against ES-Runtime's current
+      server (`tsr bench:server`)
+- [x] A fuzz target for whole server connections
 
 **Done when:** h2spec passes every case over TLS; Autobahn is clean for client
 and server.
@@ -106,9 +110,8 @@ and server.
 
 After M4, in one step, by ES-Runtime's maintainers, through the local link.
 
-- [ ] A list of the five crates' public APIs and of every behaviour that differs
-      from the code they replace, each with its entry in
-      [DECISIONS.md](DECISIONS.md)
+- [x] A list of every behaviour that differs from the code the five crates replace:
+      [D14 to D16, and D18 to D20](DECISIONS.md)
 
 **Done when:** ES-Runtime builds on the five crates and passes its whole test
 suite unchanged: `fetch`, `WebSocket`, the telemetry exporter, esdev's downloads

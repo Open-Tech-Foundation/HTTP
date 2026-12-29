@@ -1,0 +1,27 @@
+[package]
+name = "otf-http-server"
+description = "HTTP server connections: HTTP/1.1 and HTTP/2 on one port, streamed bodies, and WebSocket upgrades. Policy comes from the caller."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+otf-http-net.workspace = true
+otf-http-proto.workspace = true
+otf-http-ws.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+# This crate builds no runtime and spawns no task (D14): the caller does.
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+# Test-only: certificates for the TLS tests (D14).
+rcgen.workspace = true
+tokio-rustls.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

@@ -285,11 +285,30 @@ pub fn h2_session(rng: &mut Rng) -> Vec<u8> {
     let mut out = Vec::new();
     let cuts = rng.bytes(4);
     arbitrary_vec(&mut out, &cuts);
+    h2_frames(rng, &mut out);
+    out
+}
+
+/// `server_conn`: which protocol, then a client's requests over it.
+pub fn server_session(rng: &mut Rng) -> Vec<u8> {
+    let http2 = rng.one_in(2);
+    let mut out = vec![u8::from(http2)];
+    if http2 {
+        h2_frames(rng, &mut out);
+    } else {
+        for _ in 0..1 + rng.below(3) {
+            out.extend(request_head(rng));
+        }
+    }
+    out
+}
+
+fn h2_frames(rng: &mut Rng, out: &mut Vec<u8>) {
     let mut encoder = Encoder::new(4096);
     let mut stream: u32 = 1;
     for _ in 0..1 + rng.below(8) {
         match rng.below(8) {
-            0 => encode_settings_ack(&mut out),
+            0 => encode_settings_ack(out),
             1 => {
                 let size = rng.next() as u32 & 0xffff;
                 let setting = match rng.below(3) {
@@ -297,38 +316,38 @@ pub fn h2_session(rng: &mut Rng) -> Vec<u8> {
                     1 => Setting::HeaderTableSize(size),
                     _ => Setting::MaxFrameSize(16_384 + size),
                 };
-                encode_settings(&mut out, &[setting]);
+                encode_settings(out, &[setting]);
             }
-            2 => encode_ping(&mut out, rng.one_in(4), rng.next().to_be_bytes()),
+            2 => encode_ping(out, rng.one_in(4), rng.next().to_be_bytes()),
             3 => {
                 let on = if rng.one_in(2) {
                     0
                 } else {
                     stream.saturating_sub(2).max(1)
                 };
-                encode_window_update(&mut out, on, 1 + rng.below(1 << 16) as u32);
+                encode_window_update(out, on, 1 + rng.below(1 << 16) as u32);
             }
-            4 => encode_goaway(&mut out, 0, ErrorCode::NoError, b"bye"),
+            4 => encode_goaway(out, 0, ErrorCode::NoError, b"bye"),
             _ => {
                 let list = h2_request(rng);
                 let wire = block(&mut encoder, &list);
                 let ends = rng.one_in(3);
                 // Small frames make CONTINUATIONs.
                 let frame = if rng.one_in(3) { 16 } else { 16_384 };
-                encode_headers(&mut out, stream, &wire, ends, frame);
+                encode_headers(out, stream, &wire, ends, frame);
                 if !ends {
                     for _ in 0..rng.below(3) {
-                        encode_data(&mut out, stream, &rng.bytes(32), false);
+                        encode_data(out, stream, &rng.bytes(32), false);
                     }
                     match rng.below(4) {
-                        0 => encode_rst_stream(&mut out, stream, ErrorCode::Cancel),
+                        0 => encode_rst_stream(out, stream, ErrorCode::Cancel),
                         1 => {
                             let mut trailers = Vec::new();
                             h2_fields(rng, &mut trailers);
                             let wire = block(&mut encoder, &trailers);
-                            encode_headers(&mut out, stream, &wire, true, 16_384);
+                            encode_headers(out, stream, &wire, true, 16_384);
                         }
-                        2 => encode_data(&mut out, stream, b"end", true),
+                        2 => encode_data(out, stream, b"end", true),
                         _ => {}
                     }
                 }
@@ -336,7 +355,6 @@ pub fn h2_session(rng: &mut Rng) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 /// A proxy's answer to `CONNECT`, and perhaps the target's first bytes.

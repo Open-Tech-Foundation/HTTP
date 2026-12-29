@@ -15,10 +15,12 @@ cargo-fuzz = true
 # Dev-only fuzzing runtime, never shipped.
 libfuzzer-sys = "0.4"
 # Writes the coded bodies the decoder is tried on.
-otf-compress = { version = "0.3", features = ["brotli-encode"] }
+otf-compress = { version = "0.4", features = ["brotli-encode"] }
 otf-http-client = { path = "../crates/otf-http-client" }
 otf-http-net = { path = "../crates/otf-http-net" }
 otf-http-proto = { path = "../crates/otf-http-proto" }
+otf-http-server = { path = "../crates/otf-http-server" }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "test-util"] }
 
 [profile.release]
 debug = 1
@@ -89,6 +91,13 @@ bench = false
 [[bin]]
 name = "decode"
 path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_conn"
+path = "fuzz_targets/server_conn.rs"
 test = false
 doc = false
 bench = false

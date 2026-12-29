@@ -2,7 +2,8 @@
 //!
 //! A server is configured from a PEM certificate chain, a PEM private key and
 //! an ALPN list, and, when it asks for client certificates, the CA they must
-//! chain to and the CRLs that revoke them.
+//! chain to and the CRLs that revoke them. It may have more certificates, each
+//! presented to the clients that ask for a name it covers (SNI).
 //!
 //! The configuration is replaceable while the server runs: every accepted
 //! connection takes the one current when it arrives, so [`ServerTls::set`]
@@ -11,23 +12,42 @@
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::client::verify_server_name;
+use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{
-    CertificateDer, CertificateRevocationListDer, PrivateKeyDer,
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName,
 };
-use tokio_rustls::rustls::server::WebPkiClientVerifier;
+use tokio_rustls::rustls::server::{
+    ClientHello, ParsedCertificate, ResolvesServerCert, WebPkiClientVerifier,
+};
+use tokio_rustls::rustls::sign::CertifiedKey;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig};
 
 use crate::Error;
 use crate::tls_profile::{self, TlsProfile};
 
-/// What a TLS server is configured from.
+/// One certificate a server presents, and its key.
 #[derive(Clone, Default)]
-pub struct ServerTlsMaterial {
+pub struct ServerCertificate {
     /// PEM certificate chain, leaf first.
     pub cert: Vec<u8>,
     /// PEM private key (PKCS#8, PKCS#1 or SEC1).
     pub key: Vec<u8>,
+}
+
+/// What a TLS server is configured from.
+#[derive(Clone, Default)]
+pub struct ServerTlsMaterial {
+    /// PEM certificate chain, leaf first: the one presented to a client that
+    /// asks for no name, or for one no certificate here covers.
+    pub cert: Vec<u8>,
+    /// PEM private key (PKCS#8, PKCS#1 or SEC1).
+    pub key: Vec<u8>,
+    /// More certificates. A client that asks for a name gets the first one that
+    /// covers it, counting `cert` as the first of all; among several, the first
+    /// whose signature the client can check.
+    pub certificates: Vec<ServerCertificate>,
     /// Whether every connection must present a client certificate.
     pub request_cert: bool,
     /// PEM CA client certificates must chain to. Required with
@@ -45,6 +65,8 @@ pub struct ServerTlsUpdate {
     pub cert: Option<Vec<u8>>,
     /// PEM private key.
     pub key: Option<Vec<u8>>,
+    /// The certificates beside `cert`, all of them.
+    pub certificates: Option<Vec<ServerCertificate>>,
     /// PEM CA client certificates must chain to.
     pub client_ca: Option<Vec<u8>>,
     /// PEM CRLs client certificates are checked against.
@@ -107,6 +129,9 @@ impl ServerTls {
         if let Some(key) = update.key {
             next.key = key;
         }
+        if let Some(certificates) = update.certificates {
+            next.certificates = certificates;
+        }
         if let Some(ca) = update.client_ca {
             next.client_ca = ca;
         }
@@ -130,14 +155,13 @@ fn acceptor_for(
     material: &ServerTlsMaterial,
     alpn: &[String],
 ) -> Result<TlsAcceptor, Error> {
-    let certs = CertificateDer::pem_slice_iter(&material.cert)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(Error::tls)?;
-    if certs.is_empty() {
-        return Err(Error::tls("no certificates found in the PEM cert"));
-    }
-    let key = PrivateKeyDer::from_pem_slice(&material.key).map_err(Error::tls)?;
     let provider = tls_profile::provider(profile);
+    let main = certified(&material.cert, &material.key, &provider)?;
+    let more = material
+        .certificates
+        .iter()
+        .map(|one| certified(&one.cert, &one.key, &provider))
+        .collect::<Result<_, _>>()?;
     // TLS 1.3 only: see `tls_profile`.
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(tls_profile::server_versions(profile))
@@ -156,16 +180,76 @@ fn acceptor_for(
         }
         builder.with_no_client_auth()
     };
-    // Refuses a key that does not belong to the certificate.
-    let mut config = builder.with_single_cert(certs, key).map_err(Error::tls)?;
+    let mut config = builder.with_cert_resolver(Arc::new(Certificates { main, more }));
     config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// The certificate chain and key in `cert` and `key`. A key that does not belong
+/// to the certificate is refused.
+fn certified(
+    cert: &[u8],
+    key: &[u8],
+    provider: &CryptoProvider,
+) -> Result<Arc<CertifiedKey>, Error> {
+    let certs = CertificateDer::pem_slice_iter(cert)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Error::tls)?;
+    if certs.is_empty() {
+        return Err(Error::tls("no certificates found in the PEM cert"));
+    }
+    let key = PrivateKeyDer::from_pem_slice(key).map_err(Error::tls)?;
+    CertifiedKey::from_der(certs, key, provider)
+        .map(Arc::new)
+        .map_err(Error::tls)
+}
+
+/// A server's certificates, and which one a client gets.
+#[derive(Debug)]
+struct Certificates {
+    main: Arc<CertifiedKey>,
+    more: Vec<Arc<CertifiedKey>>,
+}
+
+impl ResolvesServerCert for Certificates {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let chosen = match hello.server_name() {
+            Some(name) if !self.more.is_empty() => self.covering(name, |key| {
+                key.key.choose_scheme(hello.signature_schemes()).is_some()
+            }),
+            _ => None,
+        };
+        Some(chosen.unwrap_or(&self.main).clone())
+    }
+}
+
+impl Certificates {
+    /// The first certificate that covers `name` and that the client `accepts`,
+    /// or else the first that covers it.
+    fn covering(
+        &self,
+        name: &str,
+        accepts: impl Fn(&CertifiedKey) -> bool,
+    ) -> Option<&Arc<CertifiedKey>> {
+        let name = ServerName::try_from(name).ok()?;
+        let mut covering = std::iter::once(&self.main).chain(&self.more).filter(|key| {
+            key.end_entity_cert()
+                .and_then(ParsedCertificate::try_from)
+                .and_then(|cert| verify_server_name(&cert, &name))
+                .is_ok()
+        });
+        let first = covering.next()?;
+        if accepts(first) {
+            return Some(first);
+        }
+        Some(covering.find(|key| accepts(key)).unwrap_or(first))
+    }
 }
 
 /// Verifies client certificates against the server's `ca` and `crl`.
 fn client_verifier(
     material: &ServerTlsMaterial,
-    provider: Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
+    provider: Arc<CryptoProvider>,
 ) -> Result<Arc<dyn tokio_rustls::rustls::server::danger::ClientCertVerifier>, Error> {
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(&material.client_ca) {
@@ -208,7 +292,7 @@ mod tests {
 
     use super::*;
     use crate::ClientIdentity;
-    use crate::test_pki::Ca;
+    use crate::test_pki::{Ca, Leaf};
 
     /// A handshake between a server under `server` and a client under
     /// `client` offering `versions`; the version and key exchange agreed, or
@@ -243,9 +327,7 @@ mod tests {
         let material = ServerTlsMaterial {
             cert: cert_pem.as_bytes().to_vec(),
             key: key_pem.as_bytes().to_vec(),
-            client_ca: Vec::new(),
-            crl: Vec::new(),
-            request_cert: false,
+            ..ServerTlsMaterial::default()
         };
         let acceptor = acceptor_for(server, &material, &[]).unwrap();
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -393,5 +475,80 @@ mod tests {
             handshake(&[&version::TLS12, &version::TLS13]).await,
             Some(ProtocolVersion::TLSv1_3)
         );
+    }
+
+    fn certificate(leaf: &Leaf) -> ServerCertificate {
+        ServerCertificate {
+            cert: leaf.cert_pem.clone().into_bytes(),
+            key: leaf.key_pem.clone().into_bytes(),
+        }
+    }
+
+    /// A name gets the first certificate that covers it, or the first of those
+    /// whose signature the client can check.
+    #[test]
+    fn a_name_gets_the_first_certificate_that_covers_it() {
+        let ca = Ca::new("Server CA");
+        let leaves = [
+            ca.leaf(&["main.test"]),
+            ca.leaf(&["shop.test", "*.shop.test"]),
+            ca.leaf(&["shop.test", "main.test"]),
+        ];
+        let provider = tls_profile::provider(TlsProfile::Default);
+        let [main, wide, both] = leaves.map(|leaf| {
+            let ServerCertificate { cert, key } = certificate(&leaf);
+            certified(&cert, &key, &provider).unwrap()
+        });
+        let certificates = Certificates {
+            main: main.clone(),
+            more: vec![wide.clone(), both.clone()],
+        };
+        let chosen = |name: &str, unusable: &[&Arc<CertifiedKey>]| {
+            certificates
+                .covering(name, |key| !unusable.iter().any(|u| u.cert == key.cert))
+                .map(|key| key.cert.clone())
+        };
+        assert_eq!(chosen("main.test", &[]), Some(main.cert.clone()));
+        assert_eq!(chosen("shop.test", &[]), Some(wide.cert.clone()));
+        assert_eq!(chosen("SHOP.test", &[]), Some(wide.cert.clone()));
+        assert_eq!(chosen("eu.shop.test", &[]), Some(wide.cert.clone()));
+        assert_eq!(chosen("a.eu.shop.test", &[]), None);
+        assert_eq!(chosen("other.test", &[]), None);
+        // The client cannot check the first one's signature.
+        assert_eq!(chosen("shop.test", &[&wide]), Some(both.cert.clone()));
+        assert_eq!(chosen("main.test", &[&main]), Some(both.cert.clone()));
+        // Nor any: the first is presented, and the handshake says why it fails.
+        assert_eq!(chosen("eu.shop.test", &[&wide]), Some(wide.cert.clone()));
+    }
+
+    #[test]
+    fn every_certificate_is_checked_before_serving() {
+        let ca = Ca::new("Server CA");
+        let (main, more) = (ca.leaf(&["main.test"]), ca.leaf(&["shop.test"]));
+        let with = |certificates: Vec<ServerCertificate>| {
+            let ServerCertificate { cert, key } = certificate(&main);
+            let material = ServerTlsMaterial {
+                cert,
+                key,
+                certificates,
+                ..ServerTlsMaterial::default()
+            };
+            ServerTls::new(TlsProfile::Default, material, &[])
+        };
+        let mixed = ServerCertificate {
+            key: main.key_pem.clone().into_bytes(),
+            ..certificate(&more)
+        };
+        assert!(with(vec![ServerCertificate::default()]).is_err());
+        assert!(with(vec![certificate(&more), mixed.clone()]).is_err());
+        // An update that is not usable changes nothing.
+        let server = with(vec![certificate(&more)]).unwrap_or_else(|e| panic!("{e}"));
+        let update = ServerTlsUpdate {
+            certificates: Some(vec![mixed]),
+            ..ServerTlsUpdate::default()
+        };
+        assert!(server.set(update).is_err());
+        let held = server.material.lock().unwrap().certificates.clone();
+        assert_eq!(held[0].cert, more.cert_pem.as_bytes());
     }
 }

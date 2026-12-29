@@ -35,7 +35,7 @@ HTTP client or server can use it.
 | `otf-http-net` | Name resolution, TCP with Happy Eyeballs, proxies, TLS client and server configuration, the trust store | `tokio`, `socket2`, `rustls`, `tokio-rustls`, `aws-lc-rs`, `webpki-roots` |
 | `otf-http-ws` | One WebSocket connection after its handshake, client or server, on any stream | `-proto`, `tokio`, `aws-lc-rs`, `futures-util` |
 | `otf-http-client` | Connection pools, requests over HTTP/1.1 and HTTP/2, redirects, decompression, the WebSocket client's handshake | `-proto`, `-net`, `-ws`, `otf-compress`, `tokio`, `bytes`, `futures-util` |
-| `otf-http-server` | Server connections over HTTP/1.1 and HTTP/2, protocol choice, WebSocket upgrades | `-proto`, `-net`, `-ws` |
+| `otf-http-server` | Server connections over HTTP/1.1 and HTTP/2, protocol choice, WebSocket upgrades | `-proto`, `-net`, `-ws`, `tokio`, `bytes`, `futures-util` |
 
 - Every crate forbids `unsafe`.
 - `-proto` has no I/O and no dependencies; it is fed bytes and returns events and
@@ -118,8 +118,12 @@ A sandboxed process with no file access uses the stub with servers it is given.
   revocation lists are given by the caller and checked offline; an outdated list
   refuses. There is no way to skip verification.
 - **Client certificates** both ways (mutual TLS).
-- **Servers:** SNI, ALPN (`h2`, `http/1.1`), and a configuration the caller can
+- **Servers:** ALPN (`h2`, `http/1.1`), and a configuration the caller can
   replace while running; each new connection takes the current one.
+- **Several certificates:** a client that asks for a name (SNI) gets the first
+  certificate that covers it, wildcards included, and among several the first
+  whose signature the client can check. A client that asks for no name, or for one
+  no certificate covers, gets the main one.
 
 ## 5. What the caller decides
 
@@ -176,6 +180,26 @@ a URL parser, does both.
 
 ## 7. Server
 
+- **Connections** come from the caller, which listens, accepts and decides how many
+  there may be. The project does the TLS handshake if asked, serves the connection
+  until it ends, and returns how it ended.
+- **Requests** arrive on a channel the caller gives, each with a way to answer it, a
+  signal that the client has gone, and the client's address, TLS facts, requested
+  server name and certificates. A request names its host and its path with the
+  query, as sent; the project builds no URL. A fragment is dropped.
+- **A host that is not one** is answered `400`, as is a request that names two
+  different ones over HTTP/2. Over HTTP/1.1 a target in absolute form counts over
+  `Host` (RFC 9112 §3.2.2).
+- **Answered without the application:** `CONNECT` with `501`, `OPTIONS *`
+  with `204`, a body declared larger than the limit with `413`, and a
+  request that comes when nothing receives them any more with `503`. A request the
+  application drops, or answers with what cannot be sent, gets `500`.
+- **Response fields** the server writes: `Date`, and the body's framing. A response
+  to `HEAD` keeps its `Content-Length`; others get the body's own.
+- **A request body** cut short, for any reason, ends with an error and never as if
+  it were whole.
+- **Draining** closes idle connections at once and others when what is in flight has
+  been answered.
 - **Protocol choice:** ALPN on TLS connections; the HTTP/2 preface on cleartext
   ones; HTTP/1.1 otherwise.
 - **HTTP/2 protections:**
@@ -194,17 +218,20 @@ a URL parser, does both.
 Every limit has a default and an option. Going over one is an error with its own
 kind ([§9](#9-errors)), never a panic and never a silent cut.
 
-| Limit | Applies to | The client's default |
+| Limit | The client's default | The server's default |
 |---|---|---|
-| Header block size and field count | both | HTTP/1.1: 408 KiB, 100 fields; HTTP/2: 16 KiB decoded |
-| Body size | both, when the caller sets one | none: bodies are streams |
-| Decompressed size | client | 1 GiB |
-| Streams per HTTP/2 connection | both | the server's limit |
-| Connect deadline | both | 30 s |
-| Idle deadline | both | 90 s |
-| Header and body deadlines | both | none; the body's is for each wait, not the whole |
-| WebSocket message size and buffered bytes | both | 64 MiB; 8 MiB is recommended |
-| Redirects | client | 20 |
+| Header block size and field count | HTTP/1.1: 408 KiB, 100 fields; HTTP/2: 16 KiB decoded | the same |
+| Body size | none: bodies are streams | none |
+| Decompressed size | 1 GiB | – |
+| Streams per HTTP/2 connection | the server's limit | 256 |
+| Connect deadline | 30 s | – |
+| Handshake deadline: TLS, then the first byte in the clear | within the connect deadline | 10 s for each |
+| Header deadline | none | HTTP/1.1: 30 s |
+| Idle deadline | 90 s | HTTP/1.1: the header deadline; HTTP/2: 20 s to a `PING`, 20 s more to close |
+| Body deadline | none; it is for each wait, not the whole | 30 s, and a second more for each KiB received |
+| WebSocket message size | 64 MiB | 64 MiB |
+| WebSocket bytes buffered to send | the caller's; 8 MiB is recommended | the same |
+| Redirects | 20 | – |
 
 ## 9. Errors
 
@@ -219,7 +246,7 @@ Each crate returns its own error type, with a kind the caller can match:
 | Proxy | the proxy refused the tunnel, or its URL is not usable |
 | Protocol | malformed bytes from the peer |
 | Limit | a limit in §8 was passed |
-| Closed | the connection ended before the response did (client) |
+| Closed | the connection ended before the response, or the request body, did |
 | Too many redirects | one more than the request allows (client) |
 | Request | a field or target that is not one, a request body that failed (client) |
 
@@ -235,7 +262,7 @@ credential. Callers map them to their own codes.
 |---|---|
 | HTTP/1.1 parsing | llhttp's test cases |
 | HPACK | RFC 7541 Appendix C, the hpack-test-case corpus |
-| HTTP/2 | h2spec, all cases over TLS |
-| WebSocket | the Autobahn test suite |
+| HTTP/2 | h2spec, all cases over TLS; in the clear all but §3.5/2, whose bytes are an HTTP/1.1 request there |
+| WebSocket | the Autobahn test suite, client and server, but for compression (cases 12 and 13) |
 | Every parser | a fuzz target |
 | HTTP/3 (later) | h3spec, the QUIC interop runner, RFC 9001 Appendix A |

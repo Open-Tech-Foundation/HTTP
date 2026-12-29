@@ -1,4 +1,5 @@
-//! What both clients are asked to do, so that only the client differs.
+//! What both clients, and both servers, are asked to do, so that only the client
+//! or the server differs.
 #![forbid(unsafe_code)]
 
 use std::time::Instant;
@@ -77,4 +78,19 @@ impl Plan {
 
 pub fn piece() -> Vec<u8> {
     vec![7; PIECE]
+}
+
+/// What a server answers a `GET` of `/` with.
+pub const HELLO: &str = "Hello, World!";
+pub const TEXT: (&str, &str) = ("content-type", "text/plain");
+
+/// A `GET` of any other path is answered with this many pieces, streamed.
+pub const DOWNLOAD_PIECES: usize = 64;
+pub const DOWNLOAD_PIECE: usize = 16 * 1024;
+
+/// The port to serve, from the command line.
+pub fn port() -> u16 {
+    let port = std::env::args().nth(1);
+    port.and_then(|port| port.parse().ok())
+        .expect("usage: <port>")
 }

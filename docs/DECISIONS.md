@@ -99,8 +99,9 @@ corpora and conformance scripts. Behaviour changes only through an entry here.
 - **`git bisect`.** Imported commits hold ES-Runtime's files as they were and do
   not build here, nor does the merge that brings them in. Skip them:
   `git bisect skip 4577c32..d31a984` (M1: the 15 imported commits and their merge)
-  `git bisect skip 8467f64..6222bd1` (M2: 14 and their merge) and
-  `git bisect skip 40f7595..555908a` (M3: 21 and their merge).
+  `git bisect skip 8467f64..6222bd1` (M2: 14 and their merge),
+  `git bisect skip 40f7595..555908a` (M3: 21 and their merge) and
+  `git bisect skip 374eea9..b9ab08c` (M4: 53 and their merge).
 
 *Rejected:* copying the files as a fresh start.
 
@@ -251,6 +252,57 @@ ordinary downloads pass; no default, against SPEC §8.
   subprotocol and the TLS facts. `open_websocket` does the same on a stream the
   caller connected. Both were on `WebSocket` in M3.
 - `-net` no longer exports its Base64; `-ws` has the one its keys need.
+
+## D20: What otf-http-server depends on, and what changed in the code moved for it
+2026-12-29. `-proto`, `-net`, `-ws`, `tokio`, `bytes` and `futures-util`, as in D17;
+nothing new. The server differs from the ES-Runtime modules it came from in these
+ways.
+
+Left in ES-Runtime, or now the caller's:
+- **Listening:** the socket, waiting after a failed accept, the limits on
+  connections in all and per address, request ids, waiting for the server to go
+  idle, and logging. `serve` returns how a connection ended instead of logging it.
+- **URLs.** A request has the authority and the path as sent. The scheme, the bound
+  address when there is no authority, dot segments, and `400` for what no URL can be
+  made of are the caller's.
+- **Header fields** have the names' case and the values' bytes as sent. ES-Runtime
+  lower-cased names, and gave a value that is not ASCII as empty.
+- **Client certificates** are given as DER. Reading them stays in ES-Runtime.
+
+Requests:
+- **They arrive on the caller's channel** as `Exchange`s, with what answers them, in
+  place of ids. `Disconnected` is a future.
+- **An absolute target's authority** counts over `Host`, as RFC 9112 §3.2.2 has it;
+  `Host` did. A query straight after that authority is kept.
+- **A fragment** is dropped over HTTP/2 too, not only HTTP/1.1.
+- **A request body cut short** is an error on every path. Over HTTP/1.1, one whose
+  request was answered before it had all been read could end as if whole.
+- **An abandoned HTTP/2 body** gives back all its window. What was received but not
+  read was lost to the connection.
+- **A deadline** too long to be a time is no deadline; it panicked.
+
+Responses:
+- **A 1xx status**, or 101 with no upgrade, is `500` over HTTP/1.1. It was sent, and
+  left the client waiting for a final answer.
+- **An upgrade** is accepted by answering with `Upgrade::response()`, to which the
+  caller adds fields; any other answer declines it.
+
+Elsewhere:
+- **SNI:** several certificates, and `server_name` on the connection. `-net`'s
+  `ServerTlsMaterial` and `ServerTlsUpdate` have a `certificates` field for it.
+- **Errors** have kinds: Tls, Protocol, Limit, Closed. A deadline is a Limit whose
+  `io_kind` is `TimedOut`.
+- **What is ready first** is asked in a fixed order, not `select!`'s random one (D17).
+- **The `Date` value** is cached per connection, not per thread, and a keep-alive
+  `PING` carries `otf-http`.
+- **WebSocket** limits are arguments; the standalone handshake is
+  `accept_websocket`. D18's WebSocket changes hold for the server as well.
+
+Conformance with those defaults: h2spec 2.6.0 passes 146 of 146 over TLS, with Go's
+switch for TLS 1.3 on, since servers speak nothing older. Autobahn 25.10.1 fails none
+of 301 cases on any agent. Its non-strict ones are messages that came together with a
+violation, for which the connection is closed at once (RFC 6455 §7.1.7) without the
+echo first.
 
 ---
 

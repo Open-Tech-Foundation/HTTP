@@ -1,106 +1,94 @@
-//! One HTTP/2 connection, served by `es-runtime-http`'s connection state
-//! machine (DECISIONS D217, phase 3) — the tokio half of the HTTP/2 server.
+//! One HTTP/2 connection, on [`otf_http_proto`]'s state machine.
 //!
 //! One task, one loop, over everything that can happen on the connection:
-//! bytes from the socket, a handler's answer arriving, the next chunk of a
-//! streamed answer, the guest consuming a request body, the drain signal and
-//! the keep-alive timer. Each request reaches the guest the way an HTTP/1.1
-//! one does — a [`Pending`] on the server's channel — so nothing above the
-//! connection knows which version carried it.
+//! bytes from the socket, an answer arriving, the next chunk of a streamed
+//! answer, the application consuming a request body, the drain signal and the
+//! keep-alive timer. Each request reaches the application the way an HTTP/1.1
+//! one does, as an [`Exchange`] on the server's channel, so nothing above the
+//! connection has to know which version carried it.
 //!
-//! Flow control is tied to the guest at both ends. A request body's window is
-//! given back to the client only as the guest's stream yields each chunk, so
+//! Flow control is tied to the application at both ends. A request body's window is
+//! given back to the client only as the application's stream yields each chunk, so
 //! an upload never gets more than a window ahead of the handler. A streamed
 //! answer's next chunk is pulled only once the last one has gone out under the
 //! client's windows, so a client that stops opening its window cannot make the
 //! server buffer the handler's output without bound.
 //!
 //! Rapid Reset (CVE-2023-44487) is counted where its cost is: a stream the
-//! client resets stays on the connection's budget until the guest's handler
+//! client resets stays on the connection's budget until the application
 //! has actually let go of it — answered, or dropped the request — not merely
 //! until the reset was read.
 
 use std::collections::HashMap;
+use std::pin::pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
-use es_runtime_http::fields::{is_field_value, is_token};
-use es_runtime_http::h2::ErrorCode;
-use es_runtime_http::h2::conn::{Config, Connection, Event};
-use es_runtime_providers::{
-    ByteStream, HttpRequestHeaders, HttpServerBody, HttpServerRequest, HttpServerResponse,
-    PeerCertificate, ProviderError,
-};
+use bytes::Bytes;
 use futures_util::FutureExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use otf_http_proto::fields::{is_field_value, is_token};
+use otf_http_proto::h2::ErrorCode;
+use otf_http_proto::h2::conn::{Connection, Event};
+use otf_http_proto::h2::headers::Pseudo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
-use crate::body_deadline::{BodyDeadline, BodyLimit};
-use crate::body_size::BodySize;
-use crate::system_http::{Pending, served_url, valid_authority};
+use crate::h1_conn::{Clock, Hosts, head_content_length};
+use crate::server::Context;
+use crate::types::{Disconnected, Responder};
+use crate::{
+    Body, BodyStream, BoxError, Error, Exchange, Headers, Request, RequestBody, Response, Trailers,
+    Version,
+};
 
-/// What a connection needs from the server it belongs to.
-pub(crate) struct ConnContext {
-    pub(crate) tx: mpsc::Sender<Pending>,
-    pub(crate) origin: Arc<str>,
-    pub(crate) peer_host: Arc<str>,
-    pub(crate) peer_port: u16,
-    pub(crate) peer_certificate: Option<Arc<PeerCertificate>>,
-    /// What the connection's TLS handshake agreed (D281); `None` on cleartext.
-    pub(crate) tls: Option<Arc<es_runtime_providers::TlsFacts>>,
-    pub(crate) drain_rx: watch::Receiver<bool>,
-    /// PING a connection that has been quiet this long, and drop it if
-    /// nothing comes back within the same interval (D43).
-    pub(crate) keep_alive: Option<Duration>,
-    pub(crate) body_limit: Option<BodyLimit>,
-    /// The most bytes one request body may carry (D262); `None` for no limit.
-    pub(crate) max_body: Option<u64>,
-    pub(crate) config: Config,
-}
-
-type Trailers = Vec<(String, String)>;
+/// The fields after a body, as the application gave them.
+type TrailerFields = Vec<(String, Vec<u8>)>;
 
 /// The most ready wakes handled before a write, and the most output held
 /// back for them.
 ///
 /// A dial between the CPU a write costs and the overlap a write buys. With
-/// none, every answer was a write of its own: 10.2 µs per request on one
-/// connection carrying 50 streams. Gathering everything ready halved that but
+/// none, every answer is a write of its own. Gathering everything ready halves
+/// the CPU per request on one connection carrying 50 streams, but in ES-Runtime
 /// cost throughput: the client then received a whole batch at once and the
-/// two ends worked in lock-step. Measured on that shape (`bench/compare-http2.sh`)
-/// — no gathering 101k req/s, 256 93k, 32 160k, 16 160k, **8 172k at 6.05 µs**,
-/// 4 148k — and the many-connection shapes unchanged.
+/// two ends worked in lock-step. Eight was the best of those measured in
+/// ES-Runtime (its `bench/compare-http2.sh`).
 const MAX_GATHER: usize = 8;
 const GATHER_BYTES: usize = 64 * 1024;
-type RequestBodyTx = mpsc::UnboundedSender<Result<Vec<u8>, ProviderError>>;
+struct RequestBodyTx {
+    chunks: mpsc::UnboundedSender<Result<Bytes, Error>>,
+    /// Told to the body when all of it has arrived.
+    whole: Arc<AtomicBool>,
+}
 
 struct StreamState {
     /// The request body's sender, while the client is still sending it.
     body_tx: Option<RequestBodyTx>,
     /// The disconnect watch's half: dropped unsent when the stream is reset
-    /// before its answer, which is what `request.signal` reports.
+    /// before its answer, which is what [`Disconnected`] reports.
     delivered: Option<oneshot::Sender<()>>,
     /// The request was `HEAD`: the answer has a head and no body.
     head: bool,
     /// Answer bytes still to send once its head is out.
-    pending: Vec<u8>,
+    pending: Bytes,
     /// The body ends with `pending`.
     end: bool,
     /// A streamed answer, parked here while its last chunk waits for window.
-    body: Option<ByteStream>,
+    body: Option<BodyStream>,
     /// Trailers to send once the body is out.
-    trailers: Option<BoxFuture<'static, Trailers>>,
+    trailers: Option<Trailers>,
     /// The answer has gone out whole (or was abandoned).
     answered: bool,
 }
 
 enum Wake {
     Read(std::io::Result<usize>),
-    Answer(u32, Result<HttpServerResponse, oneshot::error::RecvError>),
-    Chunk(u32, Option<Result<Vec<u8>, ProviderError>>, ByteStream),
-    Trailers(u32, Trailers),
+    Answer(u32, Option<Response>),
+    Chunk(u32, Option<Result<Bytes, BoxError>>, BodyStream),
+    Trailers(u32, TrailerFields),
     Released(u32, usize),
     Drain,
     KeepAlive,
@@ -113,17 +101,19 @@ struct Driver {
     /// Handlers' answers, body chunks and trailers on their way.
     wakes: FuturesUnordered<BoxFuture<'static, Wake>>,
     release_tx: mpsc::UnboundedSender<(u32, usize)>,
+    hosts: Hosts,
+    clock: Clock,
 }
 
 impl Drop for Driver {
     /// However the connection ends, a request body still arriving ends with
-    /// an error: a sender merely dropped would read to the guest as a body
+    /// an error: a sender merely dropped would read to the application as a body
     /// that ended, and a truncated upload must never pass for a whole one.
     fn drop(&mut self) {
         for state in self.streams.values_mut() {
             if let Some(tx) = state.body_tx.take() {
-                let _ = tx.send(Err(ProviderError::Other(
-                    "connection closed before the request body ended".into(),
+                let _ = tx.chunks.send(Err(Error::closed(
+                    "the connection closed before the request body ended",
                 )));
             }
         }
@@ -132,18 +122,20 @@ impl Drop for Driver {
 
 /// Serves HTTP/2 on `io` until the connection ends. `buf` holds whatever was
 /// read before the protocol was chosen (the preface, on cleartext).
-pub(crate) async fn serve<S>(mut io: S, mut buf: Vec<u8>, mut ctx: ConnContext)
+pub(crate) async fn serve<S>(mut io: S, mut buf: Vec<u8>, mut ctx: Context) -> Result<(), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (release_tx, mut release_rx) = mpsc::unbounded_channel::<(u32, usize)>();
     let mut d = Driver {
-        conn: Connection::server(ctx.config),
+        conn: Connection::server(ctx.config.http2),
         streams: HashMap::new(),
         wakes: FuturesUnordered::new(),
         release_tx,
+        hosts: Hosts::default(),
+        clock: Clock::default(),
     };
-    let mut draining = *ctx.drain_rx.borrow();
+    let mut draining = ctx.is_draining();
     if draining {
         d.conn.go_away(ErrorCode::NoError);
     }
@@ -152,11 +144,15 @@ where
     // What arrived with the protocol choice is handled first, as if just read.
     let mut wake = (!buf.is_empty()).then(|| Wake::Read(Ok(buf.len())));
     let mut gathered = 0usize;
+    // Which of reading and everything else is asked first, in turn: neither a
+    // client that never stops sending nor a busy application holds up the other.
+    let mut read_first = false;
 
     loop {
         if let Some(w) = wake.take() {
             match w {
-                Wake::Read(Ok(0) | Err(_)) => return,
+                Wake::Read(Ok(0)) => return Ok(()),
+                Wake::Read(Err(e)) => return Err(Error::broken(&e)),
                 Wake::Read(Ok(_)) => {
                     quiet_since = tokio::time::Instant::now();
                     ping_sent = false;
@@ -165,9 +161,8 @@ where
                             buf.drain(..used);
                         }
                         Err(e) => {
-                            tracing::debug!(target: "runtime::http", error = %e, "connection ended with an error");
                             let _ = write_out(&mut io, &mut d.conn).await;
-                            return;
+                            return Err(Error::protocol(e));
                         }
                     }
                 }
@@ -182,9 +177,9 @@ where
                 Wake::KeepAlive => {
                     if ping_sent {
                         // A whole interval and not a byte back: the peer is gone.
-                        return;
+                        return Err(Error::late("the client stopped answering"));
                     }
-                    d.conn.ping(*b"esrun-ka");
+                    d.conn.ping(*b"otf-http");
                     ping_sent = true;
                     quiet_since = tokio::time::Instant::now();
                 }
@@ -194,7 +189,7 @@ where
             }
         }
         // Anything else already ready is handled before writing, so a burst of
-        // answers — one batch of the guest's work, on a multiplexed connection
+        // answers — one batch of the application's work, on a multiplexed connection
         // — leaves as one write rather than a write each. The socket is not
         // tried here: on a connection with one stream nothing is waiting, and
         // a read that finds nothing is a wasted syscall per request. Bounded, so output
@@ -212,21 +207,47 @@ where
             }
         }
         gathered = 0;
-        if write_out(&mut io, &mut d.conn).await.is_err() || d.conn.is_failed() {
-            return;
+        let written = write_out(&mut io, &mut d.conn).await;
+        written.map_err(|e| Error::broken(&e))?;
+        if d.conn.is_failed() {
+            return Err(Error::protocol("the HTTP/2 connection failed"));
         }
         if draining && d.conn.is_idle_after_goaway() && d.streams.is_empty() {
             let _ = io.shutdown().await;
-            return;
+            return Ok(());
         }
-        let keep_alive_at = ctx.keep_alive.map(|interval| quiet_since + interval);
-        wake = Some(tokio::select! {
-            n = read_more(&mut io, &mut buf) => Wake::Read(n),
-            Some(w) = d.wakes.next() => w,
-            Some((stream, n)) = release_rx.recv() => Wake::Released(stream, n),
-            _ = ctx.drain_rx.changed(), if !draining => Wake::Drain,
-            () = sleep_until(keep_alive_at), if keep_alive_at.is_some() => Wake::KeepAlive,
-        });
+        let keep_alive_at = ctx
+            .config
+            .keep_alive
+            .and_then(|interval| quiet_since.checked_add(interval));
+        read_first = !read_first;
+        let next = {
+            let mut read = pin!(read_more(&mut io, &mut buf));
+            let mut drain = pin!(ctx.draining.changed());
+            let mut keep_alive = pin!(sleep_until(keep_alive_at));
+            std::future::poll_fn(|cx| {
+                if !draining && drain.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Wake::Drain);
+                }
+                for reading in [read_first, !read_first] {
+                    if reading {
+                        if let Poll::Ready(n) = read.as_mut().poll(cx) {
+                            return Poll::Ready(Wake::Read(n));
+                        }
+                    } else {
+                        if let Poll::Ready(Some(w)) = d.wakes.poll_next_unpin(cx) {
+                            return Poll::Ready(w);
+                        }
+                        if let Poll::Ready(Some((stream, n))) = release_rx.poll_recv(cx) {
+                            return Poll::Ready(Wake::Released(stream, n));
+                        }
+                    }
+                }
+                keep_alive.as_mut().poll(cx).map(|()| Wake::KeepAlive)
+            })
+            .await
+        };
+        wake = Some(next);
     }
 }
 
@@ -255,36 +276,13 @@ async fn write_out<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// The URL the guest sees: the listener's scheme, the authority the request
-/// named — `:authority`, else `Host` (see [`named_authority`]), validated as
-/// on HTTP/1.1 — or the bound address, and the path.
-fn request_url(origin: &str, named: Option<&[u8]>, path: Option<&[u8]>) -> Option<String> {
-    let (scheme, fallback) = origin.split_once("://").unwrap_or(("http", origin));
-    let host = match named.filter(|a| !a.is_empty()) {
-        Some(a) => valid_authority(std::str::from_utf8(a).ok()?)?,
-        None => fallback.to_owned(),
-    };
-    let path = std::str::from_utf8(path.unwrap_or(b"/")).ok()?;
-    // `OPTIONS *` names the server, not a resource: passed as it is.
-    if path == "*" {
-        return Some(format!("{scheme}://{host}{path}"));
-    }
-    // Joined to the authority, anything but an absolute path could name a
-    // different host (`@evil.com/x`). The h2 layer already refuses one
-    // (RFC 9113 §8.3.1); this keeps the URL right whatever reaches it.
-    if !path.starts_with('/') {
-        return None;
-    }
-    served_url(format!("{scheme}://{host}{path}"))
-}
-
 /// The authority an HTTP/2 request names. `:authority` when it is present —
 /// RFC 9113 §8.3.1: a recipient "MUST NOT use the Host header field to
 /// determine the target URI if :authority is present" — and `Host` only
 /// without one. Both present and naming different hosts is `Err`: the
-/// request is malformed (§8.3.1 again), and serving it would show the guest a
-/// host other than the one an intermediary routed it on (review F25). Compared
-/// as authorities are, ignoring ASCII case.
+/// request is malformed (§8.3.1 again), and serving it would show the application
+/// a host other than the one an intermediary routed it on. Compared as
+/// authorities are, ignoring ASCII case.
 fn named_authority<'a>(
     authority: Option<&'a [u8]>,
     host: Option<&'a [u8]>,
@@ -303,53 +301,44 @@ fn named_authority<'a>(
 /// all, which makes the answer a 500 (as on HTTP/1.1).
 fn head_fields(
     status: u16,
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Vec<u8>)>,
     body_len: Option<u64>,
     head: bool,
+    clock: &mut Clock,
 ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    // A HEAD's answer has no body to measure: the length a GET would have had
+    // is the application's to state (RFC 9110 §9.3.2).
+    let stated = if head {
+        head_content_length(&headers)
+    } else {
+        None
+    };
     let mut out = Vec::with_capacity(headers.len() + 3);
     out.push((b":status".to_vec(), status.to_string().into_bytes()));
     let mut has_date = false;
-    let mut head_length = None;
-    for (name, value) in headers {
-        let name = name.to_ascii_lowercase();
-        if !is_token(name.as_bytes()) || !is_field_value(value.as_bytes()) {
+    for (mut name, value) in headers {
+        name.make_ascii_lowercase();
+        if !is_token(name.as_bytes()) || !is_field_value(&value) {
             return None;
         }
         match name.as_str() {
-            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => {
-                continue;
-            }
-            "content-length" => {
-                // A HEAD's answer has no body to measure: the length a GET
-                // would have had is the guest's to state (RFC 9110 §9.3.2).
-                if head
-                    && head_length.is_none()
-                    && !value.is_empty()
-                    && value.bytes().all(|b| b.is_ascii_digit())
-                    && value.parse::<u64>().is_ok()
-                {
-                    head_length = Some(value);
-                }
-                continue;
-            }
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+            | "content-length" => continue,
             "date" => has_date = true,
             _ => {}
         }
-        out.push((name.into_bytes(), value.into_bytes()));
+        out.push((name.into_bytes(), value));
     }
-    if let Some(v) = head_length {
-        out.push((b"content-length".to_vec(), v.into_bytes()));
-    } else if let Some(n) = body_len {
+    if let Some(n) = stated.or(body_len) {
         out.push((b"content-length".to_vec(), n.to_string().into_bytes()));
     }
     if !has_date {
-        out.push((b"date".to_vec(), crate::h1_conn::date().to_vec()));
+        out.push((b"date".to_vec(), clock.date().to_vec()));
     }
     Some(out)
 }
 
-fn pull(stream: u32, mut body: ByteStream) -> BoxFuture<'static, Wake> {
+fn pull(stream: u32, mut body: BodyStream) -> BoxFuture<'static, Wake> {
     Box::pin(async move {
         let item = body.next().await;
         Wake::Chunk(stream, item, body)
@@ -357,7 +346,7 @@ fn pull(stream: u32, mut body: ByteStream) -> BoxFuture<'static, Wake> {
 }
 
 impl Driver {
-    async fn event(&mut self, event: Event, ctx: &mut ConnContext) {
+    async fn event(&mut self, event: Event, ctx: &mut Context) {
         match event {
             Event::Headers {
                 stream,
@@ -372,9 +361,9 @@ impl Driver {
             } => {
                 let n = data.len();
                 let tx = self.streams.get(&stream).and_then(|s| s.body_tx.as_ref());
-                // Nobody left to read it (answered, or the guest dropped the
+                // Nobody left to read it (answered, or the application dropped the
                 // body): its window comes back now.
-                if n > 0 && tx.is_none_or(|tx| tx.send(Ok(data)).is_err()) {
+                if n > 0 && tx.is_none_or(|tx| tx.chunks.send(Ok(data.into())).is_err()) {
                     self.conn.release(stream, n);
                 }
                 if end_stream {
@@ -385,11 +374,11 @@ impl Driver {
             Event::Reset { stream, .. } => {
                 if let Some(mut state) = self.streams.remove(&stream) {
                     if let Some(tx) = state.body_tx.take() {
-                        let _ = tx.send(Err(ProviderError::Other(
-                            "the client reset the stream before the request body ended".into(),
+                        let _ = tx.chunks.send(Err(Error::closed(
+                            "the client reset the stream before the request body ended",
                         )));
                     }
-                    // Dropped unsent: the guest's request.signal fires.
+                    // Dropped unsent: `Disconnected` resolves.
                     drop(state.delivered.take());
                     if state.answered {
                         self.conn.done_with(stream);
@@ -415,20 +404,21 @@ impl Driver {
     async fn request(
         &mut self,
         stream: u32,
-        pseudo: es_runtime_http::h2::headers::Pseudo,
+        pseudo: Pseudo,
         fields: Vec<(Vec<u8>, Vec<u8>)>,
         end_stream: bool,
-        ctx: &mut ConnContext,
+        ctx: &mut Context,
     ) {
-        // CONNECT asks for a tunnel this server does not open (D242), so it is
-        // answered here and never reaches the guest. On HTTP/2 the stream is
-        // its own frame of reference: refusing it ends that stream alone.
+        // CONNECT asks for a tunnel this server does not open, so it is
+        // answered here and never reaches the application. On HTTP/2 the
+        // stream is its own frame of reference: refusing it ends that stream
+        // alone.
         if pseudo.method.as_deref() == Some(b"CONNECT") {
             self.refuse(stream, b"501", end_stream);
             return;
         }
         // `OPTIONS *` (`:path` of `*`, RFC 9113 §8.3.1) asks about the server,
-        // and `*` is no URL path: the server answers it, as on HTTP/1.1.
+        // not a resource: the server answers it, as on HTTP/1.1.
         if pseudo.method.as_deref() == Some(b"OPTIONS") && pseudo.path.as_deref() == Some(b"*") {
             self.refuse(stream, b"204", end_stream);
             return;
@@ -445,77 +435,71 @@ impl Driver {
             .iter()
             .find(|(n, _)| n == b"host")
             .map(|(_, v)| v.as_slice());
-        let Ok(named) = named_authority(pseudo.authority.as_deref(), host) else {
-            // Two different hosts for one request: whichever the guest saw,
-            // a proxy in front may have routed on the other (review F25).
-            self.refuse(stream, b"400", end_stream);
-            return;
+        let named = match named_authority(pseudo.authority.as_deref(), host) {
+            Ok(None | Some(b"")) => Some(None),
+            // An authority that is not one never reaches the application:
+            // there is no URL both faithful to it and safe to route on.
+            Ok(Some(named)) => self.hosts.check(named).map(Some),
+            // Two different hosts for one request: whichever the application
+            // saw, a proxy in front may have routed on the other.
+            Err(()) => None,
         };
-        let Some(url) = request_url(&ctx.origin, named, pseudo.path.as_deref()) else {
-            // An authority that is not one never reaches the guest: there is
-            // no URL both faithful to it and safe to route on.
+        // Joined to the authority, anything but an absolute path could name a
+        // different host (`@evil.com/x`). The state machine already refuses
+        // one (RFC 9113 §8.3.1); this holds whatever reaches it.
+        let path = pseudo
+            .path
+            .and_then(|path| String::from_utf8(path).ok())
+            .filter(|path| path.starts_with('/'))
+            // A fragment is never sent (RFC 9110 §7.1); one that was is
+            // dropped, as over HTTP/1.1.
+            .map(|mut path| {
+                path.truncate(path.find('#').unwrap_or(path.len()));
+                path
+            });
+        let (Some(authority), Some(path)) = (named, path) else {
             self.refuse(stream, b"400", end_stream);
             return;
         };
         let method =
             String::from_utf8_lossy(pseudo.method.as_deref().unwrap_or(b"GET")).into_owned();
         let head = method == "HEAD";
-        // Converted only if the guest reads them (D216).
-        let headers = HttpRequestHeaders::deferred(move || {
-            fields
-                .into_iter()
-                .map(|(n, v)| {
-                    // Visible ASCII only, as on HTTP/1.1: anything else reads
-                    // as an empty value rather than as mangled text.
-                    let value = if v.iter().all(|&b| b == b'\t' || (0x20..0x7f).contains(&b)) {
-                        String::from_utf8(v).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    (String::from_utf8(n).unwrap_or_default(), value)
-                })
-                .collect()
-        });
         let (body, body_tx) = if end_stream {
-            (HttpServerBody::Empty, None)
+            (RequestBody::empty(), None)
         } else {
-            let (tx, rx) = mpsc::unbounded_channel::<Result<Vec<u8>, ProviderError>>();
-            let releaser = self.release_tx.clone();
-            // Each chunk the guest takes gives its bytes of window back.
-            let chunks = futures_util::stream::unfold(rx, move |mut rx| {
-                let releaser = releaser.clone();
-                async move {
-                    let item = rx.recv().await?;
-                    if let Ok(chunk) = &item {
-                        let _ = releaser.send((stream, chunk.len()));
-                    }
-                    Some((item, rx))
-                }
-            });
-            (
-                HttpServerBody::Stream(BodySize::wrap(
-                    BodyDeadline::wrap(Box::pin(chunks), ctx.body_limit),
-                    ctx.max_body,
-                )),
-                Some(tx),
-            )
-        };
-        let request = HttpServerRequest {
-            method,
-            url,
-            headers,
-            body,
-            // Every stream reports the connection's peer: they are one
-            // connection.
-            remote_address: ctx.peer_host.to_string(),
-            remote_port: ctx.peer_port,
-            peer_certificate: ctx.peer_certificate.clone(),
-            tls: ctx.tls.clone(),
+            let (tx, rx) = mpsc::unbounded_channel();
+            let release = self.release_tx.clone();
+            let config: &Arc<_> = &ctx.config;
+            let whole = Arc::new(AtomicBool::new(false));
+            let body = RequestBody::http2(
+                rx,
+                whole.clone(),
+                (stream, release),
+                config.body,
+                config.max_body,
+            );
+            (body, Some(RequestBodyTx { chunks: tx, whole }))
         };
         let (rtx, rrx) = oneshot::channel();
         let (dtx, drx) = oneshot::channel();
-        if ctx.tx.send((request, rtx, drx, None)).await.is_err() {
-            // The server closed: nobody will answer.
+        let exchange = Exchange {
+            request: Request {
+                method,
+                authority,
+                path,
+                version: Version::Http2,
+                headers: Headers::from_pairs(fields),
+                body,
+                // Every stream reports the connection's client: they are one
+                // connection.
+                connection: ctx.connection.clone(),
+            },
+            responder: Responder(rtx),
+            disconnected: Disconnected(drx),
+            upgrade: None,
+        };
+        if ctx.requests.send(exchange).await.is_err() {
+            // The application takes no more requests: nobody will answer.
             self.refuse(stream, b"503", end_stream);
             return;
         }
@@ -525,20 +509,21 @@ impl Driver {
                 body_tx,
                 delivered: Some(dtx),
                 head,
-                pending: Vec::new(),
+                pending: Bytes::new(),
                 end: false,
                 body: None,
                 trailers: None,
                 answered: false,
             },
         );
-        self.wakes
-            .push(Box::pin(async move { Wake::Answer(stream, rrx.await) }));
+        self.wakes.push(Box::pin(
+            async move { Wake::Answer(stream, rrx.await.ok()) },
+        ));
     }
 
-    /// Answers `stream` with a bare status, without the guest.
+    /// Answers `stream` with a bare status, without the application.
     fn refuse(&mut self, stream: u32, status: &[u8], body_ended: bool) {
-        let date = crate::h1_conn::date();
+        let date = self.clock.date();
         let _ = self.conn.send_headers(
             stream,
             [(&b":status"[..], status), (b"date", &date[..])],
@@ -553,18 +538,16 @@ impl Driver {
 
     fn body_ended(&mut self, stream: u32) {
         if let Some(state) = self.streams.get_mut(&stream) {
-            state.body_tx = None;
+            if let Some(tx) = state.body_tx.take() {
+                tx.whole.store(true, Ordering::Release);
+            }
             if state.answered {
                 self.streams.remove(&stream);
             }
         }
     }
 
-    fn answer(
-        &mut self,
-        stream: u32,
-        answer: Result<HttpServerResponse, oneshot::error::RecvError>,
-    ) {
+    fn answer(&mut self, stream: u32, answer: Option<Response>) {
         let Some(state) = self.streams.get_mut(&stream) else {
             // Reset before the answer: the handler has let go of it now.
             self.conn.done_with(stream);
@@ -575,19 +558,14 @@ impl Driver {
         if let Some(tx) = state.delivered.take() {
             let _ = tx.send(());
         }
-        let HttpServerResponse {
+        let Response {
             status,
             headers,
             body,
             trailers,
-        } = answer.unwrap_or_else(|_| HttpServerResponse {
-            // The guest dropped the request without answering.
-            status: 500,
-            headers: Vec::new(),
-            body: HttpServerBody::Empty,
-            trailers: None,
-        });
-        // A final answer is 2xx and up (to 999, as a guest may invent); a
+            // Without an answer, the application dropped the request.
+        } = answer.unwrap_or_else(|| Response::new(500));
+        // A final answer is 2xx and up (to 999, for those an application invents); a
         // 1xx — 101 included, which HTTP/2 has no use for — is not one.
         let status = if (200..=999).contains(&status) {
             status
@@ -597,34 +575,36 @@ impl Driver {
         let head = state.head;
         let no_body = head || status == 204 || status == 304;
         let (body_len, body) = match body {
-            _ if no_body => (None, HttpServerBody::Empty),
-            HttpServerBody::Bytes(b) => (Some(b.len() as u64), HttpServerBody::Bytes(b)),
-            HttpServerBody::Empty => (Some(0), HttpServerBody::Empty),
-            streamed @ HttpServerBody::Stream(_) => (None, streamed),
+            _ if no_body => (None, Body::Empty),
+            Body::Bytes(b) => (Some(b.len() as u64), Body::Bytes(b)),
+            Body::Empty => (Some(0), Body::Empty),
+            streamed @ Body::Stream(_) => (None, streamed),
         };
         let trailers = if no_body { None } else { trailers };
-        let Some(fields) = head_fields(status, headers, body_len, head) else {
+        let Some(fields) = head_fields(status, headers, body_len, head, &mut self.clock) else {
             let _ = self
                 .conn
                 .send_headers(stream, [(&b":status"[..], &b"500"[..])], true);
             self.finish(stream);
             return;
         };
-        let empty = matches!(body, HttpServerBody::Empty) && trailers.is_none();
+        let empty = matches!(body, Body::Empty) && trailers.is_none();
         let pairs = fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice()));
         if self.conn.send_headers(stream, pairs, empty).is_err() || empty {
             self.finish(stream);
             return;
         }
-        let state = self.streams.get_mut(&stream).expect("checked above");
+        let Some(state) = self.streams.get_mut(&stream) else {
+            return;
+        };
         state.trailers = trailers;
         match body {
-            HttpServerBody::Bytes(data) => {
+            Body::Bytes(data) => {
                 state.pending = data;
                 state.end = true;
             }
-            HttpServerBody::Empty => state.end = true,
-            HttpServerBody::Stream(body) => {
+            Body::Empty => state.end = true,
+            Body::Stream(body) => {
                 self.wakes.push(pull(stream, body));
                 return;
             }
@@ -632,12 +612,7 @@ impl Driver {
         self.flush(stream);
     }
 
-    fn chunk(
-        &mut self,
-        stream: u32,
-        item: Option<Result<Vec<u8>, ProviderError>>,
-        body: ByteStream,
-    ) {
+    fn chunk(&mut self, stream: u32, item: Option<Result<Bytes, BoxError>>, body: BodyStream) {
         let Some(state) = self.streams.get_mut(&stream) else {
             return; // reset meanwhile: the body goes with the stream
         };
@@ -674,7 +649,7 @@ impl Driver {
         let ends_here = state.end && state.trailers.is_none();
         match self.conn.send_data(stream, &state.pending, ends_here) {
             Ok(n) => {
-                state.pending.drain(..n);
+                let _ = state.pending.split_to(n);
             }
             Err(_) => {
                 self.finish(stream);
@@ -699,13 +674,13 @@ impl Driver {
         }
     }
 
-    fn send_trailers(&mut self, stream: u32, trailers: &Trailers) {
+    fn send_trailers(&mut self, stream: u32, trailers: &TrailerFields) {
         if !self.streams.contains_key(&stream) {
             return;
         }
         let fields: Vec<(Vec<u8>, Vec<u8>)> = trailers
             .iter()
-            .map(|(n, v)| (n.to_ascii_lowercase().into_bytes(), v.as_bytes().to_vec()))
+            .map(|(n, v)| (n.to_ascii_lowercase().into_bytes(), v.clone()))
             .filter(|(n, v)| is_token(n) && is_field_value(v))
             .collect();
         // No trailers after all: the body ends with an empty DATA frame, not
@@ -730,16 +705,16 @@ impl Driver {
             return;
         };
         state.answered = true;
-        state.pending = Vec::new();
+        state.pending = Bytes::new();
         state.body = None;
         state.trailers = None;
         match &state.body_tx {
             None => {
                 self.streams.remove(&stream);
             }
-            // Answered while the client is still sending a body the guest no
-            // longer reads: stop it (RFC 9113 §8.1), and its window with it.
-            Some(tx) if tx.is_closed() => {
+            // Answered while the client is still sending a body nobody reads
+            // any longer: stop it (RFC 9113 §8.1), and its window with it.
+            Some(tx) if tx.chunks.is_closed() => {
                 self.streams.remove(&stream);
                 self.conn.reset(stream, ErrorCode::NoError);
             }
@@ -750,7 +725,7 @@ impl Driver {
 
 #[cfg(test)]
 mod tests {
-    use super::head_fields;
+    use super::{Clock, head_fields};
 
     fn head(
         headers: &[(&str, &str)],
@@ -759,9 +734,9 @@ mod tests {
     ) -> Option<Vec<(String, String)>> {
         let headers = headers
             .iter()
-            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .map(|(n, v)| (n.to_string(), v.as_bytes().to_vec()))
             .collect();
-        head_fields(201, headers, body_len, head).map(|fields| {
+        head_fields(201, headers, body_len, head, &mut Clock::default()).map(|fields| {
             fields
                 .into_iter()
                 .map(|(n, v)| (String::from_utf8(n).unwrap(), String::from_utf8(v).unwrap()))
@@ -801,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn framing_and_connection_fields_from_the_guest_are_not_sent_as_given() {
+    fn framing_and_connection_fields_from_the_application_are_not_sent_as_given() {
         // Matched in any case: the body decides the length, and HTTP/2 has no
         // use for fields that describe an HTTP/1.1 connection (§8.2.2).
         let fields = head(
@@ -850,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn a_date_is_added_unless_the_guest_set_one() {
+    fn a_date_is_added_unless_the_application_set_one() {
         let fields = head(&[], Some(0), false).unwrap();
         assert!(
             fields
@@ -865,13 +840,13 @@ mod tests {
 }
 
 /// The driver serving over an in-memory pipe, with our own client state
-/// machine as the peer and the test as the guest: what h2spec cannot see —
-/// flow control tied to the guest's reading, and Rapid Reset counted until
-/// the guest lets go.
+/// machine as the peer and the test as the application: what h2spec cannot see,
+/// which is flow control tied to the application's reading, and Rapid Reset
+/// counted until it lets go.
 #[cfg(test)]
 mod driver_tests {
 
-    /// Review F25: `:authority` names the target whenever it is present; a
+    /// `:authority` names the target whenever it is present; a
     /// `Host` that names a different host makes the request malformed; `Host`
     /// alone is used only without `:authority`.
     #[test]
@@ -902,96 +877,29 @@ mod driver_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use es_runtime_http::h2::ErrorCode;
-    use es_runtime_http::h2::conn::{Config, Connection, Event};
-    use es_runtime_providers::{HttpServerBody, HttpServerResponse};
-    use futures_util::StreamExt;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-    use tokio::sync::{mpsc, watch};
+    use otf_http_proto::h2::ErrorCode;
+    use otf_http_proto::h2::conn::{Config, Connection, Event};
+    use tokio::sync::mpsc;
 
-    use super::{ConnContext, serve};
-    use crate::system_http::Pending;
+    use crate::test_client::Peer;
+    use crate::{Body, Exchange, Response, Server};
 
-    struct Peer {
-        client: Connection,
-        io: DuplexStream,
-        /// The server closed the pipe.
-        closed: bool,
-        goaway: Option<ErrorCode>,
-    }
-
-    impl Peer {
-        /// Writes what the client owes, then reads what the server says until
-        /// it has been quiet for a moment.
-        async fn exchange(&mut self) -> Vec<Event> {
-            let out = self.client.output().to_vec();
-            self.client.consume_output(out.len());
-            if !out.is_empty() && self.io.write_all(&out).await.is_err() {
-                self.closed = true;
-            }
-            let mut events = Vec::new();
-            let mut buf = Vec::new();
-            loop {
-                let mut chunk = [0u8; 64 * 1024];
-                match tokio::time::timeout(Duration::from_millis(50), self.io.read(&mut chunk))
-                    .await
-                {
-                    Ok(Ok(0) | Err(_)) => {
-                        self.closed = true;
-                        break;
-                    }
-                    Ok(Ok(n)) => {
-                        buf.extend_from_slice(&chunk[..n]);
-                        let used = self.client.receive(&buf).expect("the server speaks HTTP/2");
-                        buf.drain(..used);
-                        while let Some(e) = self.client.poll_event() {
-                            if let Event::GoAway { code, .. } = e {
-                                self.goaway = Some(code);
-                            }
-                            events.push(e);
-                        }
-                        // What the client owes back (ACKs, window updates).
-                        let out = self.client.output().to_vec();
-                        self.client.consume_output(out.len());
-                        if !out.is_empty() && self.io.write_all(&out).await.is_err() {
-                            self.closed = true;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            events
-        }
-    }
-
-    fn start(
-        server: Config,
-        client: Config,
-    ) -> (Peer, mpsc::Receiver<Pending>, watch::Sender<bool>) {
+    fn start(server: Config, client: Config) -> (Peer, mpsc::Receiver<Exchange>, Server) {
         let (a, b) = tokio::io::duplex(1 << 20);
         let (tx, rx) = mpsc::channel(1024);
-        let (drain, drain_rx) = watch::channel(false);
-        let ctx = ConnContext {
-            tx,
-            origin: Arc::from("http://127.0.0.1:1"),
-            peer_host: Arc::from("127.0.0.1"),
-            peer_port: 2,
-            peer_certificate: None,
-            tls: None,
-            drain_rx,
+        let config = crate::Config {
+            http2: server,
             keep_alive: None,
-            body_limit: None,
-            max_body: None,
-            config: server,
+            ..crate::Config::default()
         };
-        tokio::spawn(serve(b, Vec::new(), ctx));
-        let peer = Peer {
-            client: Connection::client(client),
-            io: a,
-            closed: false,
-            goaway: None,
-        };
-        (peer, rx, drain)
+        let serving = Server::new(config, tx);
+        let server = serving.clone();
+        tokio::spawn(async move {
+            let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 2));
+            serving.serve(b, crate::Connection::new(peer)).await
+        });
+        let peer = Peer::new(Connection::client(client), Box::new(a));
+        (peer, rx, server)
     }
 
     fn get(path: &[u8]) -> Vec<(&[u8], &[u8])> {
@@ -1003,34 +911,32 @@ mod driver_tests {
         ]
     }
 
-    fn ok(body: HttpServerBody) -> HttpServerResponse {
-        HttpServerResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "text/plain".into())],
-            body,
-            trailers: None,
-        }
+    fn ok(body: impl Into<Body>) -> Response {
+        Response::new(200)
+            .with_header("content-type", "text/plain")
+            .with_body(body)
     }
 
-    /// `:path` with dot segments reaches the guest resolved, as on HTTP/1.1:
-    /// `Request.url` is what `new URL()` makes of it.
+    /// `:path` reaches the application as it came: resolving its dot segments is
+    /// a URL parser's, and the caller has the one that counts.
     #[tokio::test]
-    async fn a_dot_segment_path_reaches_the_guest_resolved() {
-        let (mut peer, mut rx, _drain) = start(Config::default(), Config::default());
+    async fn a_dot_segment_path_reaches_the_application_as_sent() {
+        let (mut peer, mut rx, _server) = start(Config::default(), Config::default());
         peer.client
             .open_stream(get(b"/public/%2E%2E/admin?b=1"), true)
             .unwrap();
         peer.exchange().await;
-        let (request, _answer, _delivered, _upgrade) = rx.recv().await.unwrap();
-        assert_eq!(request.url, "http://example.test/admin?b=1");
+        let request = rx.recv().await.unwrap().request;
+        assert_eq!(request.path, "/public/%2E%2E/admin?b=1");
+        assert_eq!(request.authority.as_deref(), Some("example.test"));
     }
 
-    /// Review F25, over a connection: a `Host` naming another host than
-    /// `:authority` is answered 400 and never reaches the guest; one that
+    /// A `Host` naming another host than
+    /// `:authority` is answered 400 and never reaches the application; one that
     /// agrees is served at `:authority`.
     #[tokio::test]
     async fn a_host_that_disagrees_with_the_authority_is_refused() {
-        let (mut peer, mut rx, _drain) = start(Config::default(), Config::default());
+        let (mut peer, mut rx, _server) = start(Config::default(), Config::default());
         let mut fields = get(b"/x");
         fields.push((b"host", b"evil.example"));
         let stream = peer.client.open_stream(fields, true).unwrap();
@@ -1042,22 +948,22 @@ mod driver_tests {
             if *s == stream && pseudo.status == Some(400))),
             "{events:?}"
         );
-        assert!(rx.try_recv().is_err(), "the guest saw the request");
+        assert!(rx.try_recv().is_err(), "the application saw the request");
 
         let mut fields = get(b"/y");
         fields.push((b"host", b"EXAMPLE.test"));
         peer.client.open_stream(fields, true).unwrap();
         peer.exchange().await;
-        let (request, _answer, _delivered, _upgrade) = rx.recv().await.unwrap();
-        assert_eq!(request.url, "http://example.test/y");
+        let request = rx.recv().await.unwrap().request;
+        assert_eq!(request.path, "/y");
     }
 
-    /// A `:scheme` an HTTP server does not serve is refused before the guest
+    /// A `:scheme` an HTTP server does not serve is refused before the application
     /// sees it; `https` on a cleartext listener — a TLS-terminating proxy's
-    /// h2c — reaches it (review 3, hardening).
+    /// h2c — reaches it.
     #[tokio::test]
     async fn only_an_http_or_https_scheme_is_served() {
-        let (mut peer, mut rx, _drain) = start(Config::default(), Config::default());
+        let (mut peer, mut rx, _server) = start(Config::default(), Config::default());
         let fields: Vec<(&[u8], &[u8])> = get(b"/x")
             .into_iter()
             .map(|(n, v)| {
@@ -1077,7 +983,7 @@ mod driver_tests {
             if *s == stream && pseudo.status == Some(400))),
             "{events:?}"
         );
-        assert!(rx.try_recv().is_err(), "the guest saw the request");
+        assert!(rx.try_recv().is_err(), "the application saw the request");
 
         let fields: Vec<(&[u8], &[u8])> = get(b"/y")
             .into_iter()
@@ -1091,23 +997,25 @@ mod driver_tests {
             .collect();
         peer.client.open_stream(fields, true).unwrap();
         peer.exchange().await;
-        let (request, _answer, _delivered, _upgrade) = rx.recv().await.unwrap();
-        assert_eq!(request.url, "http://example.test/y");
+        let request = rx.recv().await.unwrap().request;
+        assert_eq!(request.path, "/y");
     }
 
     #[tokio::test]
-    async fn a_request_reaches_the_guest_and_its_answer_the_client() {
-        let (mut peer, mut rx, _drain) = start(Config::default(), Config::default());
+    async fn a_request_reaches_the_application_and_its_answer_the_client() {
+        let (mut peer, mut rx, _server) = start(Config::default(), Config::default());
         let stream = peer.client.open_stream(get(b"/a?b=1"), true).unwrap();
         peer.exchange().await;
-        let (request, answer, _delivered, upgrade) = rx.recv().await.unwrap();
+        let Exchange {
+            request,
+            responder,
+            upgrade,
+            ..
+        } = rx.recv().await.unwrap();
         assert_eq!(request.method, "GET");
-        assert_eq!(request.url, "http://example.test/a?b=1");
+        assert_eq!(request.path, "/a?b=1");
         assert!(upgrade.is_none(), "HTTP/2 has no upgrade");
-        answer
-            .send(ok(HttpServerBody::Bytes(b"hello".to_vec())))
-            .ok()
-            .unwrap();
+        responder.respond(ok(b"hello".to_vec())).unwrap();
         let events = peer.exchange().await;
         assert!(
             matches!(&events[0], Event::Headers { stream: s, pseudo, fields, end_stream: false }
@@ -1126,17 +1034,17 @@ mod driver_tests {
         );
     }
 
-    /// An upload gets at most a stream window ahead of a guest that does not
+    /// An upload gets at most a stream window ahead of an application that does not
     /// read, and moves on as soon as it does.
-    #[tokio::test]
-    async fn a_request_body_moves_only_as_the_guest_reads_it() {
+    #[tokio::test(start_paused = true)]
+    async fn a_request_body_moves_only_as_the_application_reads_it() {
         let window = 64 * 1024;
         let server = Config {
             stream_window: window,
             connection_window: 1 << 20,
             ..Config::default()
         };
-        let (mut peer, mut rx, _drain) = start(server, Config::default());
+        let (mut peer, mut rx, _server) = start(server, Config::default());
         let mut post = get(b"/upload");
         post[0].1 = b"POST";
         let stream = peer.client.open_stream(post, false).unwrap();
@@ -1149,15 +1057,15 @@ mod driver_tests {
         peer.exchange().await;
         assert_eq!(sent, window as usize, "the upload outran the window");
 
-        let (request, answer, _, _) = rx.recv().await.unwrap();
-        let HttpServerBody::Stream(mut chunks) = request.body else {
-            panic!("a streamed body");
-        };
+        let Exchange {
+            request, responder, ..
+        } = rx.recv().await.unwrap();
+        let mut chunks = request.body;
         let mut read = 0;
         while read < body.len() {
-            // The guest reads what has arrived, which gives window back.
+            // The application reads what has arrived, which gives window back.
             while let Ok(Some(chunk)) =
-                tokio::time::timeout(Duration::from_millis(20), chunks.next()).await
+                tokio::time::timeout(Duration::from_millis(20), chunks.chunk()).await
             {
                 read += chunk.unwrap().len();
             }
@@ -1169,7 +1077,7 @@ mod driver_tests {
             assert!(sent - read <= window as usize, "{sent} sent, {read} read");
         }
         assert_eq!(read, body.len());
-        answer.send(ok(HttpServerBody::Empty)).ok().unwrap();
+        responder.respond(ok(Body::Empty)).unwrap();
         let events = peer.exchange().await;
         assert!(
             matches!(
@@ -1183,7 +1091,7 @@ mod driver_tests {
         );
     }
 
-    /// A streamed answer is pulled from the guest only as the client's window
+    /// A streamed answer is pulled from the application only as the client's window
     /// lets it out: a client that never opens its window costs one chunk.
     #[tokio::test]
     async fn a_streamed_answer_is_pulled_only_as_the_window_allows() {
@@ -1192,20 +1100,19 @@ mod driver_tests {
             connection_window: 65_535,
             ..Config::default()
         };
-        let (mut peer, mut rx, _drain) = start(Config::default(), client);
+        let (mut peer, mut rx, _server) = start(Config::default(), client);
         let stream = peer.client.open_stream(get(b"/stream"), true).unwrap();
         peer.exchange().await;
-        let (_, answer, _, _) = rx.recv().await.unwrap();
+        let responder = rx.recv().await.unwrap().responder;
         let pulled = Arc::new(AtomicUsize::new(0));
         let counter = pulled.clone();
-        let chunk = vec![9u8; 16 * 1024];
+        let chunk = bytes::Bytes::from(vec![9u8; 16 * 1024]);
         let endless = futures_util::stream::repeat_with(move || {
             counter.fetch_add(chunk.len(), Ordering::SeqCst);
             Ok(chunk.clone())
         });
-        answer
-            .send(ok(HttpServerBody::Stream(Box::pin(endless))))
-            .ok()
+        responder
+            .respond(ok(Body::Stream(Box::pin(endless))))
             .unwrap();
         let mut received = 0;
         for e in peer.exchange().await {
@@ -1236,21 +1143,21 @@ mod driver_tests {
         assert!(more > 0);
     }
 
-    /// CVE-2023-44487: requests opened and reset while the guest is still on
+    /// CVE-2023-44487: requests opened and reset while the application is still on
     /// them end the connection past the budget...
     #[tokio::test]
-    async fn rapid_reset_against_a_busy_guest_ends_the_connection() {
+    async fn rapid_reset_against_a_busy_application_ends_the_connection() {
         let server = Config {
             max_pending_resets: 10,
             ..Config::default()
         };
-        let (mut peer, mut rx, _drain) = start(server, Config::default());
+        let (mut peer, mut rx, _server) = start(server, Config::default());
         let mut held = Vec::new();
         for _ in 0..30 {
             let stream = peer.client.open_stream(get(b"/"), true).unwrap();
             peer.client.reset(stream, ErrorCode::Cancel);
             peer.exchange().await;
-            // The guest has the request and is still working on it.
+            // The application has the request and is still working on it.
             while let Ok(pending) = rx.try_recv() {
                 held.push(pending);
             }
@@ -1261,20 +1168,21 @@ mod driver_tests {
         assert_eq!(peer.goaway, Some(ErrorCode::EnhanceYourCalm));
     }
 
-    /// ...but a client that cancels requests the guest then lets go of — a
+    /// ...but a client that cancels requests the application then lets go of — a
     /// browser navigating — never runs out.
-    #[tokio::test]
+    // The clock is paused, so the waits for quiet between steps take no time.
+    #[tokio::test(start_paused = true)]
     async fn ordinary_cancellations_do_not_exhaust_the_budget() {
         let server = Config {
             max_pending_resets: 10,
             ..Config::default()
         };
-        let (mut peer, mut rx, _drain) = start(server, Config::default());
+        let (mut peer, mut rx, _server) = start(server, Config::default());
         for _ in 0..100 {
             let stream = peer.client.open_stream(get(b"/"), true).unwrap();
             peer.client.reset(stream, ErrorCode::Cancel);
             peer.exchange().await;
-            // The guest notices the cancellation and drops the request.
+            // The application notices the cancellation and drops the request.
             while let Ok(pending) = rx.try_recv() {
                 drop(pending);
             }
@@ -1284,50 +1192,56 @@ mod driver_tests {
         assert!(!peer.closed);
     }
 
-    /// A connection lost mid-upload fails the guest's body; it never reads as
+    /// A connection lost mid-upload fails the application's body; it never reads as
     /// a body that ended.
     #[tokio::test]
     async fn a_connection_lost_mid_body_fails_the_body() {
-        let (mut peer, mut rx, _drain) = start(Config::default(), Config::default());
+        let (mut peer, mut rx, _server) = start(Config::default(), Config::default());
         let mut post = get(b"/upload");
         post[0].1 = b"POST";
         let stream = peer.client.open_stream(post, false).unwrap();
         peer.client.send_data(stream, b"half of it", false).unwrap();
         peer.exchange().await;
-        let (request, _answer, _, _) = rx.recv().await.unwrap();
-        let HttpServerBody::Stream(mut body) = request.body else {
-            panic!("a streamed body");
-        };
-        assert_eq!(body.next().await.unwrap().unwrap(), b"half of it");
+        let Exchange {
+            request,
+            responder: _responder,
+            ..
+        } = rx.recv().await.unwrap();
+        let mut body = request.body;
+        assert_eq!(body.chunk().await.unwrap().unwrap(), "half of it");
         drop(peer); // the client vanishes
         assert!(
-            matches!(body.next().await, Some(Err(_))),
+            matches!(body.chunk().await, Some(Err(_))),
             "a truncated body must fail"
         );
     }
 
     #[tokio::test]
     async fn a_reset_before_the_answer_fires_the_disconnect_signal() {
-        let (mut peer, mut rx, _drain) = start(Config::default(), Config::default());
+        let (mut peer, mut rx, _server) = start(Config::default(), Config::default());
         let stream = peer.client.open_stream(get(b"/"), true).unwrap();
         peer.exchange().await;
-        let (_, _answer, delivered, _) = rx.recv().await.unwrap();
+        let Exchange {
+            responder: _responder,
+            disconnected,
+            ..
+        } = rx.recv().await.unwrap();
         peer.client.reset(stream, ErrorCode::Cancel);
         peer.exchange().await;
-        assert!(delivered.await.is_err(), "the guest's signal should fire");
+        assert!(disconnected.await, "the application should be told");
     }
 
     #[tokio::test]
     async fn trailers_follow_the_body() {
-        let (mut peer, mut rx, _drain) = start(Config::default(), Config::default());
+        let (mut peer, mut rx, _server) = start(Config::default(), Config::default());
         let stream = peer.client.open_stream(get(b"/grpc"), true).unwrap();
         peer.exchange().await;
-        let (_, answer, _, _) = rx.recv().await.unwrap();
-        let mut response = ok(HttpServerBody::Bytes(b"payload".to_vec()));
+        let responder = rx.recv().await.unwrap().responder;
+        let mut response = ok(b"payload".to_vec());
         response.trailers = Some(Box::pin(async {
-            vec![("grpc-status".to_string(), "0".to_string())]
+            vec![("grpc-status".to_string(), b"0".to_vec())]
         }));
-        answer.send(response).ok().unwrap();
+        responder.respond(response).unwrap();
         let events = peer.exchange().await;
         assert!(
             matches!(
@@ -1350,17 +1264,17 @@ mod driver_tests {
 
     #[tokio::test]
     async fn a_head_answer_keeps_its_length_and_sends_no_body() {
-        let (mut peer, mut rx, _drain) = start(Config::default(), Config::default());
+        let (mut peer, mut rx, _server) = start(Config::default(), Config::default());
         let mut head = get(b"/");
         head[0].1 = b"HEAD";
         peer.client.open_stream(head, true).unwrap();
         peer.exchange().await;
-        let (_, answer, _, _) = rx.recv().await.unwrap();
-        let mut response = ok(HttpServerBody::Bytes(b"ignored".to_vec()));
+        let responder = rx.recv().await.unwrap().responder;
+        let mut response = ok(b"ignored".to_vec());
         response
             .headers
-            .push(("content-length".into(), "1234".into()));
-        answer.send(response).ok().unwrap();
+            .push(("content-length".into(), b"1234".to_vec()));
+        responder.respond(response).unwrap();
         let events = peer.exchange().await;
         assert!(
             matches!(&events[..], [Event::Headers { end_stream: true, fields, .. }]
@@ -1371,18 +1285,15 @@ mod driver_tests {
 
     #[tokio::test]
     async fn draining_finishes_the_open_request_then_closes() {
-        let (mut peer, mut rx, drain) = start(Config::default(), Config::default());
+        let (mut peer, mut rx, server) = start(Config::default(), Config::default());
         let stream = peer.client.open_stream(get(b"/"), true).unwrap();
         peer.exchange().await;
-        let (_, answer, _, _) = rx.recv().await.unwrap();
-        drain.send(true).unwrap();
+        let responder = rx.recv().await.unwrap().responder;
+        server.drain();
         peer.exchange().await;
         assert_eq!(peer.goaway, Some(ErrorCode::NoError));
         assert!(!peer.closed, "the open request is still owed its answer");
-        answer
-            .send(ok(HttpServerBody::Bytes(b"last".to_vec())))
-            .ok()
-            .unwrap();
+        responder.respond(ok(b"last".to_vec())).unwrap();
         let events = peer.exchange().await;
         assert!(events.contains(&Event::Data {
             stream,
@@ -1392,20 +1303,27 @@ mod driver_tests {
         assert!(peer.closed, "nothing left open: the connection closes");
     }
 
-    /// A path is joined to the authority only when it is absolute: one that
-    /// is not could put the authority in userinfo and name another host.
-    #[test]
-    fn a_path_that_is_not_absolute_names_no_url() {
-        assert_eq!(
-            super::request_url("https://127.0.0.1:443", Some(b"example.com"), Some(b"/a"))
-                .as_deref(),
-            Some("https://example.com/a")
-        );
-        for path in [&b"@evil.com/x"[..], b"evil.com", b"?q"] {
-            assert_eq!(
-                super::request_url("https://127.0.0.1:443", Some(b"example.com"), Some(path)),
-                None
-            );
+    /// An abandoned upload gives back the window its unread chunks held: the
+    /// connection's is shared, and later uploads would stall without it.
+    #[tokio::test]
+    async fn abandoned_uploads_do_not_use_up_the_connections_window() {
+        let server = Config {
+            stream_window: 65_535,
+            connection_window: 65_535,
+            ..Config::default()
+        };
+        let (mut peer, mut rx, _server) = start(server, Config::default());
+        let mut post = get(b"/upload");
+        post[0].1 = b"POST";
+        for round in 0..8 {
+            let stream = peer.client.open_stream(post.clone(), false).unwrap();
+            let sent = peer.client.send_data(stream, &[0; 40_000], false).unwrap();
+            assert_eq!(sent, 40_000, "no window left in round {round}");
+            peer.exchange().await;
+            // Dropped with everything it was sent still unread.
+            let responder = rx.recv().await.unwrap().responder;
+            responder.respond(ok(Body::Empty)).unwrap();
+            peer.exchange().await;
         }
     }
 }

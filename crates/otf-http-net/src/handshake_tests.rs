@@ -37,6 +37,7 @@ fn material(server: &Leaf, client_ca: Option<&Ca>, crl: &str) -> ServerTlsMateri
             .map(|ca| ca.pem.clone().into_bytes())
             .unwrap_or_default(),
         crl: crl.as_bytes().to_vec(),
+        ..ServerTlsMaterial::default()
     }
 }
 
@@ -265,6 +266,7 @@ fn client_certificate_options_are_checked_before_serving() {
             request_cert,
             client_ca: client_ca.to_vec(),
             crl: crl.to_vec(),
+            ..ServerTlsMaterial::default()
         };
         let Err(error) = ServerTls::new(TlsProfile::Default, material, &[]) else {
             panic!("{what} was accepted");
