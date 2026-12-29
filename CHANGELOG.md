@@ -65,6 +65,7 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- The lock files cover every crate, at the versions tested for the first release.
 - `otf-http-client` needs `otf-compress` 0.4, the first release whose decoders can
   refuse bytes after the end of a body.
 - `otf-http-client` decodes a body only as it is read, in all four codings. A few
