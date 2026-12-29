@@ -33,7 +33,7 @@ HTTP client or server can use it.
 |---|---|---|
 | `otf-http-proto` | Sans-I/O state machines: header fields and dates, HTTP/1.1 (requests, responses, chunked coding), HTTP/2 (frames, HPACK, connection and streams), WebSocket framing. Later QUIC and HTTP/3 (QPACK) | nothing |
 | `otf-http-net` | Name resolution, TCP with Happy Eyeballs, proxies, TLS client and server configuration, the trust store | `tokio`, `socket2`, `rustls`, `tokio-rustls`, `aws-lc-rs`, `webpki-roots` |
-| `otf-http-ws` | One WebSocket connection after its handshake, client or server, on any stream | `-proto`, `tokio`, `bytes`, `aws-lc-rs`, `futures-util` |
+| `otf-http-ws` | One WebSocket connection after its handshake, client or server, on any stream | `-proto`, `tokio`, `bytes`, `aws-lc-rs` |
 | `otf-http-client` | Connection pools, requests over HTTP/1.1 and HTTP/2, redirects, decompression, the WebSocket client's handshake | `-proto`, `-net`, `-ws`, `otf-compress`, `tokio`, `bytes`, `futures-util` |
 | `otf-http-server` | Server connections over HTTP/1.1 and HTTP/2, protocol choice, WebSocket upgrades | `-proto`, `-net`, `-ws`, `tokio`, `bytes`, `futures-util` |
 
@@ -213,6 +213,10 @@ a URL parser, does both.
 - **A WebSocket message** shares its payload with its clones, so sending one on many
   connections holds it once. Each connection counts its full length against its own
   maximum of buffered bytes.
+- **A peer too far behind:** a message sent while that maximum is already queued is
+  dropped, which the send reports and is not an error. The connection is closed with
+  1013, and its receiver gets that close as it would the peer's own. This does not
+  wait for the peer to read or for the program to receive.
 - The application sees requests and writes responses as streams; the project
   never buffers a whole body unless a limit says so.
 

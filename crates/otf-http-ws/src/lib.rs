@@ -20,7 +20,9 @@ mod error;
 mod key;
 mod text;
 
-pub use conn::{MAX_BUFFERED, Message, WebSocket, WebSocketReceiver, WebSocketSender};
+pub use conn::{
+    MAX_BUFFERED, Message, Sent, TRY_AGAIN_LATER, WebSocket, WebSocketReceiver, WebSocketSender,
+};
 pub use error::{Error, ErrorKind};
 pub use key::{accept_key, new_key};
 pub use otf_http_proto::ws::{Limits, Role};

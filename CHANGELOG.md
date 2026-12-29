@@ -34,6 +34,10 @@ All notable changes to this project are recorded here. The format follows
 - WebSocket messages share their payload with their clones, so one message can be
   sent on many connections without a copy for each: `Message::Text` holds a `Text`
   and `Message::Binary` a `Bytes` (D21).
+- A WebSocket message for a peer too far behind is dropped without an error:
+  `WebSocketSender::send` returns `Sent::Queued` or `Sent::Dropped`, and the receiver
+  gets the close with 1013. This now also works while the program is not receiving
+  (D22).
 - `otf-http-server`, moved from ES-Runtime with its history: HTTP/1.1 and HTTP/2
   connections on one port, streamed bodies both ways, and WebSocket upgrades. The
   caller listens, and takes requests from a channel. What differs from ES-Runtime's

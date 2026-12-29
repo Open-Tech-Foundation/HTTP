@@ -10,8 +10,8 @@
 #![allow(clippy::indexing_slicing)]
 
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -30,8 +30,12 @@ use crate::{Error, ErrorKind, Text};
 /// large payload, or thousands on a small one.
 pub const MAX_BUFFERED: u64 = 8 << 20;
 
-/// §7.4.2's "Try Again Later": a peer whose queue ran away.
-const TRY_AGAIN_LATER: u16 = 1013;
+/// "Try Again Later": the code a connection is closed with when its peer has
+/// fallen further behind than its sender's bound.
+pub const TRY_AGAIN_LATER: u16 = 1013;
+
+/// The reason that goes with [`TRY_AGAIN_LATER`].
+const OVERFLOWED: &str = "send queue overflowed";
 
 /// The longest a close frame's reason may be (§5.5: 125 bytes with its code).
 const MAX_REASON: usize = 123;
@@ -52,8 +56,9 @@ pub enum Message {
     Text(Text),
     /// A binary message.
     Binary(Bytes),
-    /// Received: the peer closed, and the close was answered. Sent: begins the
-    /// closing handshake.
+    /// Received: the connection is closed. The peer closed it and was answered,
+    /// or, with [`TRY_AGAIN_LATER`], this end closed it for a peer too far behind
+    /// ([`Sent::Dropped`]). Sent: begins the closing handshake.
     Close {
         /// The status code, when there is one.
         code: Option<u16>,
@@ -339,10 +344,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> WebSocket<S> {
         let (outbound, outbound_rx) = mpsc::channel(CHANNEL);
         let buffered = Arc::new(AtomicU64::new(0));
         let overflow = Arc::new(Notify::new());
+        let last = Last::default();
         tokio::spawn(run(
             self,
             Ends {
                 inbound: inbound_tx,
+                last: last.clone(),
                 outbound: outbound_rx,
                 buffered: buffered.clone(),
                 overflow: overflow.clone(),
@@ -355,9 +362,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> WebSocket<S> {
                 max_buffered,
                 overflow,
             },
-            WebSocketReceiver { inbound },
+            WebSocketReceiver { inbound, last },
         )
     }
+}
+
+/// What became of a message given to [`WebSocketSender::send`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    /// It is in the queue, and goes out unless the connection ends first.
+    Queued,
+    /// It was dropped: the peer is behind by the bound or more. The connection is
+    /// being closed with [`TRY_AGAIN_LATER`], and the receiver gets that
+    /// [`Message::Close`].
+    Dropped,
 }
 
 /// The sending half of a [split](WebSocket::split) WebSocket; clones share it.
@@ -385,18 +403,24 @@ impl Drop for Reserved<'_> {
 }
 
 impl WebSocketSender {
-    /// Queues a message; the connection's task writes it.
+    /// Queues a message; the connection's task writes it. One queued after a
+    /// close is not written.
     ///
     /// A message is taken while what is already queued is under the bound, so
     /// one large message on an idle connection always goes. Past the bound the
-    /// peer has fallen behind: the connection is closed with 1013, so that both
-    /// ends learn why.
+    /// peer has fallen behind: the message is [dropped](Sent::Dropped) and the
+    /// connection closed. That is a result and not an error, since the program
+    /// did nothing wrong and the connection says why it ended.
     ///
     /// # Errors
-    /// [`ErrorKind::Closed`], [`ErrorKind::Limit`] past the bound, and
+    /// [`ErrorKind::Closed`] once the connection has ended, and
     /// [`ErrorKind::Request`] for a close that cannot be sent.
-    pub async fn send(&self, message: Message) -> Result<(), Error> {
+    pub async fn send(&self, message: Message) -> Result<Sent, Error> {
         message.check()?;
+        // What was queued when the connection ended stays counted.
+        if self.outbound.is_closed() {
+            return Err(Error::closed());
+        }
         let bytes = message.len();
         // One atomic step: two sends that each read a value below the bound
         // would otherwise both be taken.
@@ -409,13 +433,7 @@ impl WebSocketSender {
             // `notify_one` leaves a permit behind when the task is busy, which
             // it is likely to be now; `notify_waiters` would not.
             self.overflow.notify_one();
-            return Err(Error::new(
-                ErrorKind::Limit,
-                format!(
-                    "the WebSocket peer is more than {} bytes behind",
-                    self.max_buffered
-                ),
-            ));
+            return Ok(Sent::Dropped);
         }
         let reserved = Reserved {
             buffered: &self.buffered,
@@ -427,7 +445,7 @@ impl WebSocketSender {
             .map_err(|_| Error::closed())?;
         // The task gives them back, once they are written.
         std::mem::forget(reserved);
-        Ok(())
+        Ok(Sent::Queued)
     }
 
     /// The bytes queued and not yet written.
@@ -440,22 +458,38 @@ impl WebSocketSender {
 /// The receiving half of a [split](WebSocket::split) WebSocket.
 #[derive(Debug)]
 pub struct WebSocketReceiver {
-    inbound: mpsc::Receiver<Result<Message, Error>>,
+    inbound: mpsc::Receiver<Message>,
+    last: Last,
 }
 
+/// How a connection ended, for its receiver once it has every message before
+/// that. Beside the channel, so that a connection whose receiver is not being
+/// read can still end.
+type Last = Arc<Mutex<Option<Result<Message, Error>>>>;
+
 impl WebSocketReceiver {
-    /// As [`WebSocket::recv`].
+    /// As [`WebSocket::recv`]. The last message is also a [`Message::Close`] when
+    /// this end closed the connection for a peer too far behind.
     ///
     /// # Errors
     /// As [`WebSocket::recv`].
     pub async fn recv(&mut self) -> Option<Result<Message, Error>> {
-        self.inbound.recv().await
+        match self.inbound.recv().await {
+            Some(message) => Some(Ok(message)),
+            None => self
+                .last
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        }
     }
 }
 
 /// What a connection's task shares with its two handles.
 struct Ends {
-    inbound: mpsc::Sender<Result<Message, Error>>,
+    inbound: mpsc::Sender<Message>,
+    /// How it ended, set before `inbound` is dropped.
+    last: Last,
     outbound: mpsc::Receiver<Message>,
     /// Bytes taken by `send` and not yet written.
     buffered: Arc<AtomicU64>,
@@ -470,6 +504,20 @@ enum Wake {
     Send(Option<Message>),
 }
 
+/// Waits for `work` unless the bound is passed first: then `None`. A peer that
+/// has stopped reading, or a receiver nobody reads, stops the work too.
+async fn unless_overflowed<T>(overflow: &Notify, work: impl Future<Output = T>) -> Option<T> {
+    let mut overflowed = pin!(overflow.notified());
+    let mut work = pin!(work);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(done) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(done));
+        }
+        overflowed.as_mut().poll(cx).map(|()| None)
+    })
+    .await
+}
+
 /// Runs one split connection until it ends.
 async fn run<S>(socket: WebSocket<S>, ends: Ends)
 where
@@ -477,60 +525,119 @@ where
 {
     let WebSocket {
         io,
-        mut decoder,
-        mut buf,
+        decoder,
+        buf,
         mut writer,
         done,
         ..
     } = socket;
     let Ends {
         inbound,
-        mut outbound,
+        last,
+        outbound,
         buffered,
         overflow,
     } = ends;
     if done {
         return;
     }
-    let (mut rd, mut wr) = tokio::io::split(io);
+    let (rd, mut wr) = tokio::io::split(io);
+    let reading = Reading {
+        rd,
+        decoder,
+        buf,
+        inbound: &inbound,
+    };
+    let end = serve(
+        reading,
+        &mut writer,
+        &mut wr,
+        outbound,
+        &buffered,
+        &overflow,
+    )
+    .await;
+    // The program is told first, and the peer without waiting for the program:
+    // neither holds up the other.
+    let ended = match end {
+        End::Lost => return,
+        End::Released => None,
+        End::Told(how) => Some(how),
+        // A close frame rather than a dropped connection, so both ends learn why.
+        End::Overflowed => {
+            let _ = writer.close(Some(TRY_AGAIN_LATER), OVERFLOWED);
+            Some(Ok(Message::Close {
+                code: Some(TRY_AGAIN_LATER),
+                reason: OVERFLOWED.to_string(),
+            }))
+        }
+    };
+    *last.lock().unwrap_or_else(PoisonError::into_inner) = ended;
+    drop(inbound);
+    let _ = tokio::time::timeout(LAST_WORDS, async {
+        writer.flush(&mut wr).await?;
+        // For a server, which closes the TCP connection first (§7.1.1).
+        wr.shutdown().await
+    })
+    .await;
+}
+
+/// Why a split connection is over.
+enum End {
+    /// The stream ended or failed. The receiver finds no close: 1006.
+    Lost,
+    /// Nobody is left to use it.
+    Released,
+    /// The peer's close, which completes the closing handshake, or how it broke
+    /// the protocol.
+    Told(Result<Message, Error>),
+    /// The peer is so far behind that the queue for it passed its bound.
+    Overflowed,
+}
+
+/// The receiving side of a connection's task.
+struct Reading<'a, R> {
+    rd: R,
+    decoder: Decoder,
+    buf: Vec<u8>,
+    inbound: &'a mpsc::Sender<Message>,
+}
+
+/// Moves messages both ways until there is a reason to stop. What must still go
+/// to the peer is left in `writer`.
+async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    mut reading: Reading<'_, R>,
+    writer: &mut Writer,
+    wr: &mut W,
+    mut outbound: mpsc::Receiver<Message>,
+    buffered: &AtomicU64,
+    overflow: &Notify,
+) -> End {
     // Frames that came with the handshake are read before anything else.
-    let mut pending_read = !buf.is_empty();
+    let mut pending_read = !reading.buf.is_empty();
     // Which of reading and sending is asked first, in turn: neither a peer that
     // never stops nor a caller that never stops holds up the other.
     let mut send_first = false;
     loop {
         if pending_read {
             pending_read = false;
-            match read_frames(&mut decoder, &mut buf, &mut writer, &inbound).await {
-                Flow::Continue => {}
-                Flow::End(last) => {
-                    // Told to both ends at once: neither waits for the other
-                    // to read.
-                    let tell = async {
-                        if let Some(last) = last {
-                            let _ = inbound.send(last).await;
-                        }
-                    };
-                    let answer = async {
-                        writer.last_words(&mut wr).await;
-                        // For a server, which closes the TCP connection first
-                        // (§7.1.1).
-                        let _ = wr.shutdown().await;
-                    };
-                    futures_util::future::join(tell, answer).await;
-                    return;
-                }
+            match unless_overflowed(overflow, reading.frames(writer)).await {
+                None => return End::Overflowed,
+                Some(Some(end)) => return end,
+                Some(None) => {}
             }
-            if writer.flush(&mut wr).await.is_err() {
-                return;
+            match unless_overflowed(overflow, writer.flush(wr)).await {
+                None => return End::Overflowed,
+                Some(Err(_)) => return End::Lost,
+                Some(Ok(())) => {}
             }
         }
         send_first = !send_first;
         let wake = {
             let mut overflowed = pin!(overflow.notified());
             let mut read = pin!(async {
-                buf.reserve(16 * 1024);
-                rd.read_buf(&mut buf).await
+                reading.buf.reserve(16 * 1024);
+                reading.rd.read_buf(&mut reading.buf).await
             });
             let mut send = pin!(outbound.recv());
             std::future::poll_fn(|cx| {
@@ -552,16 +659,9 @@ where
             .await
         };
         match wake {
-            // A peer so far behind that its queue passed the bound: a close
-            // frame rather than a dropped connection, so both ends learn why.
-            Wake::Overflow => {
-                let _ = writer.close(Some(TRY_AGAIN_LATER), "send queue overflowed");
-                writer.last_words(&mut wr).await;
-                return;
-            }
-            // The stream ended without a closing handshake: dropping `inbound`
-            // makes the next `recv` resolve `None` (1006).
-            Wake::Read(Ok(0) | Err(_)) => return,
+            Wake::Overflow => return End::Overflowed,
+            // The stream ended without a closing handshake.
+            Wake::Read(Ok(0) | Err(_)) => return End::Lost,
             Wake::Read(Ok(_)) => pending_read = true,
             Wake::Send(mut message) => {
                 // A burst of queued sends goes out as one write.
@@ -569,99 +669,71 @@ where
                 loop {
                     let Some(next) = message else {
                         // Every sender is gone.
-                        writer.last_words(&mut wr).await;
-                        return;
+                        return End::Released;
                     };
                     fed += next.len();
                     if writer.message(&next).is_err() {
-                        return;
+                        return End::Lost;
                     }
                     match outbound.try_recv() {
                         Ok(next) => message = Some(next),
                         Err(_) => break,
                     }
                 }
-                // A peer that has stopped reading stops this write too, so the
-                // bound is listened for meanwhile.
-                let flushed = {
-                    let mut overflowed = pin!(overflow.notified());
-                    let mut flush = pin!(writer.flush(&mut wr));
-                    std::future::poll_fn(|cx| {
-                        if let Poll::Ready(flushed) = flush.as_mut().poll(cx) {
-                            return Poll::Ready(Some(flushed));
-                        }
-                        overflowed.as_mut().poll(cx).map(|()| None)
-                    })
-                    .await
-                };
-                match flushed {
+                match unless_overflowed(overflow, writer.flush(wr)).await {
                     // Off the queue once it has reached the transport.
                     Some(Ok(())) => {
                         buffered.fetch_sub(fed, Ordering::Relaxed);
                     }
-                    Some(Err(_)) => return,
-                    None => {
-                        let _ = writer.close(Some(TRY_AGAIN_LATER), "send queue overflowed");
-                        writer.last_words(&mut wr).await;
-                        return;
-                    }
+                    Some(Err(_)) => return End::Lost,
+                    None => return End::Overflowed,
                 }
             }
         }
     }
 }
 
-enum Flow {
-    Continue,
-    /// The connection is over once what is queued is written, and the receiver
-    /// has this: the peer's close, which completes the closing handshake, or
-    /// how it broke the protocol. Nothing when the receiver is gone.
-    End(Option<Result<Message, Error>>),
-}
-
-/// Decodes every whole frame in `buf` and acts on it.
-async fn read_frames(
-    decoder: &mut Decoder,
-    buf: &mut Vec<u8>,
-    writer: &mut Writer,
-    inbound: &mpsc::Sender<Result<Message, Error>>,
-) -> Flow {
-    let mut at = 0;
-    let flow = loop {
-        let message = match decoder.decode(&buf[at..]) {
-            Ok(None) => break Flow::Continue,
-            Ok(Some((event, used))) => {
-                at += used;
-                match event {
-                    None | Some(Event::Pong(_)) => continue,
-                    // Control frames stay here.
-                    Some(Event::Ping(payload)) => {
-                        if writer.pong(&payload).is_err() {
-                            break Flow::End(None);
+impl<R> Reading<'_, R> {
+    /// Decodes every whole frame that has arrived and acts on it. `Some` when
+    /// the connection is over once what is queued is written.
+    async fn frames(&mut self, writer: &mut Writer) -> Option<End> {
+        let mut at = 0;
+        let end = loop {
+            let message = match self.decoder.decode(&self.buf[at..]) {
+                Ok(None) => break None,
+                Ok(Some((event, used))) => {
+                    at += used;
+                    match event {
+                        None | Some(Event::Pong(_)) => continue,
+                        // Control frames stay here.
+                        Some(Event::Ping(payload)) => {
+                            if writer.pong(&payload).is_err() {
+                                break Some(End::Released);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    Some(Event::Text(t)) => Message::Text(t.into()),
-                    Some(Event::Binary(b)) => Message::Binary(b.into()),
-                    Some(Event::Close { code, reason }) => {
-                        // Completes the handshake, echoing the code and reason,
-                        // so both ends report the same close.
-                        let _ = writer.close(code, &reason);
-                        break Flow::End(Some(Ok(Message::Close { code, reason })));
+                        Some(Event::Text(t)) => Message::Text(t.into()),
+                        Some(Event::Binary(b)) => Message::Binary(b.into()),
+                        Some(Event::Close { code, reason }) => {
+                            // Completes the handshake, echoing the code and
+                            // reason, so both ends report the same close.
+                            let _ = writer.close(code, &reason);
+                            break Some(End::Told(Ok(Message::Close { code, reason })));
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                let _ = writer.close(Some(e.code), e.why);
-                break Flow::End(Some(Err(violation(e))));
+                Err(e) => {
+                    let _ = writer.close(Some(e.code), e.why);
+                    break Some(End::Told(Err(violation(e))));
+                }
+            };
+            if self.inbound.send(message).await.is_err() {
+                break Some(End::Released);
             }
         };
-        if inbound.send(Ok(message)).await.is_err() {
-            break Flow::End(None);
-        }
-    };
-    buf.drain(..at);
-    flow
+        self.buf.drain(..at);
+        end
+    }
 }
 
 #[cfg(test)]
@@ -718,6 +790,11 @@ mod tests {
         let socket = WebSocket::new(io, Vec::new(), Role::Server, Limits::default());
         let (sender, receiver) = socket.split(max);
         (sender, receiver, peer)
+    }
+
+    /// The close a program gets when its peer fell too far behind.
+    fn overflowed() -> Message {
+        close(1013, "send queue overflowed")
     }
 
     #[test]
@@ -869,7 +946,7 @@ mod tests {
     }
 
     /// A peer that stops reading: the queue fills to its bound, the send past
-    /// it fails, and the connection ends even though the write in progress
+    /// it is dropped, and the connection ends even though the write in progress
     /// never does.
     #[tokio::test(start_paused = true)]
     async fn a_peer_that_never_reads_is_dropped_at_the_bound() {
@@ -882,16 +959,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sender.buffered(), 50_000);
-        let error = sender.send(Message::Text("x".into())).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Limit, "{error}");
-        assert!(
-            receiver.recv().await.is_none(),
-            "the connection stayed open"
-        );
-        assert_eq!(
-            sender.send(close(1000, "")).await.unwrap_err().kind(),
-            ErrorKind::Closed
-        );
+        let sent = sender.send(Message::Text("x".into())).await;
+        assert_eq!(sent.unwrap(), Sent::Dropped);
+        // The program is told at once, not when the peer has been given up on.
+        let start = tokio::time::Instant::now();
+        assert_eq!(receiver.recv().await.unwrap().unwrap(), overflowed());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(receiver.recv().await.is_none());
+        for late in [close(1000, ""), Message::Text("late".into())] {
+            assert_eq!(
+                sender.send(late).await.unwrap_err().kind(),
+                ErrorKind::Closed
+            );
+        }
         let mut written = Vec::new();
         peer.read_to_end(&mut written).await.unwrap();
         assert!(written.len() <= 1024);
@@ -902,7 +982,7 @@ mod tests {
     async fn a_peer_past_the_bound_is_told_to_try_again_later() {
         let (io, mut peer) = tokio::io::duplex(1024);
         let socket = WebSocket::new(io, Vec::new(), Role::Client, Limits::default());
-        let (sender, _receiver) = socket.split(1000);
+        let (sender, mut receiver) = socket.split(1000);
         sender
             .send(Message::Binary(vec![1; 5000].into()))
             .await
@@ -910,18 +990,80 @@ mod tests {
         // The message is on its way once its first byte arrives. Passing the
         // bound does not wait for what is still in the queue.
         let mut buf = vec![peer.read_u8().await.unwrap()];
-        assert!(sender.send(Message::Text("x".into())).await.is_err());
+        let sent = sender.send(Message::Text("x".into())).await;
+        assert_eq!(sent.unwrap(), Sent::Dropped);
         assert_eq!(
             next_event(&mut peer, Role::Server, &mut buf).await,
             Some(Event::Binary(vec![1; 5000]))
         );
-        assert!(matches!(
+        assert_eq!(
             next_event(&mut peer, Role::Server, &mut buf).await,
             Some(Event::Close {
                 code: Some(TRY_AGAIN_LATER),
-                ..
+                reason: OVERFLOWED.into(),
             })
-        ));
+        );
+        // Both ends learn the same.
+        assert_eq!(receiver.recv().await.unwrap().unwrap(), overflowed());
+    }
+
+    /// A program that has stopped receiving does not keep a connection that has
+    /// passed its bound: what it has not taken is still there, then the close.
+    #[tokio::test(start_paused = true)]
+    async fn an_overflow_ends_a_connection_nobody_receives_from() {
+        let (sender, mut receiver, peer) = piped(1000);
+        let (mut peer_rd, mut peer_wr) = tokio::io::split(peer);
+        let many = CHANNEL + 5;
+        for _ in 0..many {
+            let frame = masked(Opcode::Text, b"unread");
+            peer_wr.write_all(&frame).await.unwrap();
+        }
+        // The task now waits for the receiver to make room.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let sent = sender.send(Message::Binary(vec![1; 5000].into())).await;
+        assert_eq!(sent.unwrap(), Sent::Queued);
+        let sent = sender.send(Message::Text("x".into())).await;
+        assert_eq!(sent.unwrap(), Sent::Dropped);
+        let mut written = Vec::new();
+        let ended = tokio::time::timeout(2 * LAST_WORDS, peer_rd.read_to_end(&mut written));
+        ended.await.expect("the connection stayed open").unwrap();
+        for _ in 0..CHANNEL {
+            let message = receiver.recv().await.unwrap().unwrap();
+            assert_eq!(message, Message::Text("unread".into()));
+        }
+        assert_eq!(receiver.recv().await.unwrap().unwrap(), overflowed());
+        assert!(receiver.recv().await.is_none());
+    }
+
+    /// One message to many connections: the one whose peer is behind is closed,
+    /// no send fails, and the others get everything.
+    #[tokio::test]
+    async fn an_overflow_in_a_broadcast_closes_only_its_own_connection() {
+        let mut connections: Vec<_> = (0..3).map(|_| piped(8000)).collect();
+        let mut buffers = vec![Vec::new(); 3];
+        for round in 0..3u8 {
+            let message = Message::Binary(vec![round; 5000].into());
+            let sends = connections.iter().map(|(s, _, _)| s.send(message.clone()));
+            let sent = futures_util::future::try_join_all(sends).await;
+            let behind = if round < 2 {
+                Sent::Queued
+            } else {
+                Sent::Dropped
+            };
+            assert_eq!(sent.unwrap(), [Sent::Queued, behind, Sent::Queued]);
+            for at in [0, 2] {
+                let (sender, _, peer) = &mut connections[at];
+                assert_eq!(
+                    next_event(peer, Role::Client, &mut buffers[at]).await,
+                    Some(Event::Binary(vec![round; 5000]))
+                );
+                while sender.buffered() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        let (_, receiver, _) = &mut connections[1];
+        assert_eq!(receiver.recv().await.unwrap().unwrap(), overflowed());
     }
 
     #[tokio::test]

@@ -233,6 +233,7 @@ Connections:
 WebSocket:
 - **A send past the queue's bound** is refused with a Limit error, as well as
   closing the connection (1013). That now also works while a write is stuck.
+  Replaced by D22: it is dropped without an error.
 - **A violation** by the peer reaches the receiver as an error; it looked like a
   connection that vanished.
 - **A close frame** to a peer that has stopped reading is given up after 5 s.
@@ -320,6 +321,29 @@ connections. `Message::Binary` holds `bytes::Bytes`, and `Message::Text` holds o
 *Rejected:* `Bytes` checked once as UTF-8, which without `unsafe` has to be checked
 again every time it is read as text; `Arc<str>`, which copies the text when it is made
 and again when it is taken out.
+
+## D22: A message for a peer too far behind is dropped, not refused
+2026-12-30. `WebSocketSender::send` returns what became of the message:
+`Sent::Queued`, or `Sent::Dropped` when the peer is behind by the bound. The
+connection is then closed with 1013, and its receiver gets `Message::Close` with that
+code and the reason `send queue overflowed`.
+- **A result, not an error,** because the call did what it should: the program did
+  nothing wrong, and one slow peer must not end a broadcast through `?`. Being a type
+  of its own, it cannot be mistaken for another failure, as a kind shared with other
+  limits could.
+- **A send after the connection has ended** is still `Closed`, and so are the sends
+  that were waiting for room when it did. As in ES-Runtime.
+- **The close event says 1013.** In ES-Runtime only the peer was told; its program
+  got the end of the stream, which it reports as 1006. The code we moved did the same.
+- **The bound holds when the program is not receiving.** In ES-Runtime, and in ours
+  until now, a connection waiting to hand over a message did not notice it.
+- **How a connection ended is kept beside the channel** of received messages, so one
+  whose receiver is not being read still ends. Its last bytes, and its shutdown, have
+  5 seconds together.
+- `-ws` no longer ships `futures-util` (D19); its tests use it.
+
+*Rejected:* an error kind of its own, which every caller would have to take out of
+its error path again.
 
 ---
 

@@ -8,7 +8,7 @@ use std::io;
 pub enum ErrorKind {
     /// The peer broke RFC 6455.
     Protocol,
-    /// A message, or what waits to be sent, passed its limit.
+    /// A message from the peer passed its limit.
     Limit,
     /// The connection has ended.
     Closed,

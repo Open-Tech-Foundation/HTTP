@@ -14,12 +14,12 @@ otf-http-proto.workspace = true
 aws-lc-rs.workspace = true
 # Payloads that clones share (D21).
 bytes.workspace = true
-futures-util.workspace = true
 # `rt` is for a split connection's task on the caller's runtime; this crate
 # builds none (D14).
 tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
+futures-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]
