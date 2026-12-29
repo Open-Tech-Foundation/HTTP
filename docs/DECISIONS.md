@@ -383,6 +383,18 @@ Neither side has: the target, the fields or the subprotocols of a standalone
 handshake for the program to see or choose from. A server that needs them upgrades from
 HTTP, which has all three.
 
+## D24: What the WebSocket broadcast benchmark compares
+2026-12-30. `tsr bench:ws-broadcast` sends one 16 KiB message to 1,000 connections and
+reports the time, the server's CPU time and its memory per broadcast.
+- **Against two others:** ES-Runtime's own broadcast, until it switches, and this
+  crate with a copy of the message per connection, which is what D21 saves.
+- **A broadcast ends** when every peer has the whole message, not when the sends
+  return, which would leave out the writing.
+- **Only on an idle machine:** it fails when the load is 1 or more, rather than report
+  numbers that mean nothing.
+- **What it cannot show:** sharing saves the copies that wait in queues. Each connection
+  still frames the message into a buffer of its own (D21), and keeps the buffer.
+
 ---
 
 ## Proposed

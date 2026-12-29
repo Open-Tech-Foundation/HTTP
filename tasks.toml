@@ -61,12 +61,22 @@ run = "./scripts/check-hpack-tables.sh"
 run = "./scripts/fuzz.sh"
 
 # Our client against ES-Runtime's, which must be beside this repository.
+# The benchmarks build ES-Runtime's crates too, whose warnings are not ours to fail
+# on.
 [tasks."bench:client"]
 run = "./scripts/bench-client.sh"
+env = { RUSTFLAGS = "" }
 
 # Our server against ES-Runtime's; also needs oha (cargo install oha).
 [tasks."bench:server"]
 run = "./scripts/bench-server.sh"
+env = { RUSTFLAGS = "" }
+
+# One WebSocket message to 1,000 connections, ours and ES-Runtime's. Waits for an
+# idle machine, and fails without one.
+[tasks."bench:ws-broadcast"]
+run = "./scripts/bench-ws-broadcast.sh"
+env = { RUSTFLAGS = "" }
 
 # HTTP/2 conformance of the server, over TLS and in the clear. Downloads h2spec.
 [tasks.h2spec]

@@ -1,5 +1,5 @@
-# Our client and server against ES-Runtime's: run as `tsr bench:client` and
-# `tsr bench:server`. Never published,
+# Our client, server and WebSocket broadcast against ES-Runtime's: run as
+# `tsr bench:client`, `tsr bench:server` and `tsr bench:ws-broadcast`. Never published,
 # and not part of the workspace: it needs ../ES-Runtime, whose client brings the
 # whole runtime with it.
 [package]
@@ -18,7 +18,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 otf-http-client = { path = "../crates/otf-http-client" }
 otf-http-net = { path = "../crates/otf-http-net" }
 otf-http-server = { path = "../crates/otf-http-server" }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 # ES-Runtime's request takes one.
 url = "2"
 
