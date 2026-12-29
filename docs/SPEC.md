@@ -217,6 +217,8 @@ a URL parser, does both.
   dropped, which the send reports and is not an error. The connection is closed with
   1013, and its receiver gets that close as it would the peer's own. This does not
   wait for the peer to read or for the program to receive.
+- **A WebSocket's task** runs on the caller's runtime, or is the caller's to run, and
+  finishes when the connection has ended.
 - The application sees requests and writes responses as streams; the project
   never buffers a whole body unless a limit says so.
 

@@ -345,6 +345,44 @@ code and the reason `send queue overflowed`.
 *Rejected:* an error kind of its own, which every caller would have to take out of
 its error path again.
 
+## D23: What of ES-Runtime's WebSocket code moves here, and what stays
+2026-12-30, from its `system_websocket.rs` and `ws_conn.rs` as they are before the
+switch. One thing was missing here for ES-Runtime to do what it does:
+- **A connection's task.** ES-Runtime's holds the connection's places under the limits
+  in all and per address until the connection ends. `split` started the task itself
+  and said nothing of its end. `split_undriven` hands it to the caller.
+
+Already covered:
+
+| ES-Runtime | Here |
+|---|---|
+| dialling: proxies, TLS, keepalive, one deadline | `Client::websocket`; the allowlist is the connect check (SPEC §5) |
+| the client handshake on a stream that is open | `open_websocket` |
+| the standalone server's handshake | `accept_websocket` |
+| a connection its HTTP server upgraded | `Upgrade::websocket`, or `WebSocket::new` on any stream |
+| one size limit for a message and its frames | `Limits`, both the same; `usize::MAX` is none |
+| the bound on what waits to be sent | `split`'s argument; `u64::MAX` is none |
+| the count of it | `WebSocketSender::buffered` |
+| the host's own WebSocket, for esdev | `WebSocket`, with `send`, `recv` and a close as a `Message` |
+
+Stays in ES-Runtime, as with HTTP (D20):
+- **Listening** and its limits: retries after a failed accept, connections in all and
+  per address, the deadline for the handshake, and logging.
+- **Ids and queues:** its table of connections, receives a program abandons, and
+  `accept`.
+- **What its programs see:** a close without a code as 1005, and an end without a close
+  as 1006. A peer's violation is an error here; ES-Runtime reports 1006 for it too.
+- **The loop of a broadcast** over its table: a `send` of a clone to each, all at once.
+
+ES-Runtime has to change one thing. A close with a code or reason that no peer may get
+is `ErrorKind::Request` here, and nothing is sent. ES-Runtime sent the code as it was
+and cut the reason. `WebSocket` checks both first, but the `close` of `runtime:websocket`
+checks neither and ignores the error, which would leave the connection open.
+
+Neither side has: the target, the fields or the subprotocols of a standalone
+handshake for the program to see or choose from. A server that needs them upgrades from
+HTTP, which has all three.
+
 ---
 
 ## Proposed

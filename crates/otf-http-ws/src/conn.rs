@@ -334,18 +334,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> WebSocket<S> {
     /// A handle for each direction, over a task that owns the connection.
     /// `max_buffered` is the most bytes the sender holds for a peer that does
-    /// not read them ([`MAX_BUFFERED`] is a usual one).
+    /// not read them ([`MAX_BUFFERED`] is a usual one, and `u64::MAX` no bound).
     ///
     /// The connection ends when the peer ends it, when the receiver is dropped
     /// with a message for it, or when every sender is dropped.
     #[must_use]
     pub fn split(self, max_buffered: u64) -> (WebSocketSender, WebSocketReceiver) {
+        let (sender, receiver, connection) = self.split_undriven(max_buffered);
+        tokio::spawn(connection);
+        (sender, receiver)
+    }
+
+    /// As [`split`](Self::split), without the task: the third part is the
+    /// connection, which does nothing until the caller runs it. It finishes when
+    /// the connection has ended and the stream is closed, so what must last exactly
+    /// as long (a place under a limit on connections, a tracing span) goes in the
+    /// caller's task around it. Dropping it drops the connection.
+    pub fn split_undriven(
+        self,
+        max_buffered: u64,
+    ) -> (
+        WebSocketSender,
+        WebSocketReceiver,
+        impl Future<Output = ()> + Send + 'static,
+    ) {
         let (inbound_tx, inbound) = mpsc::channel(CHANNEL);
         let (outbound, outbound_rx) = mpsc::channel(CHANNEL);
         let buffered = Arc::new(AtomicU64::new(0));
         let overflow = Arc::new(Notify::new());
         let last = Last::default();
-        tokio::spawn(run(
+        let connection = run(
             self,
             Ends {
                 inbound: inbound_tx,
@@ -354,7 +372,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> WebSocket<S> {
                 buffered: buffered.clone(),
                 overflow: overflow.clone(),
             },
-        ));
+        );
         (
             WebSocketSender {
                 outbound,
@@ -363,6 +381,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> WebSocket<S> {
                 overflow,
             },
             WebSocketReceiver { inbound, last },
+            connection,
         )
     }
 }
@@ -860,6 +879,89 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1)).await;
         let counts: Vec<_> = connections.iter().map(|(s, _, _)| s.buffered()).collect();
         assert_eq!(counts, [15_000, 0, 15_000]);
+    }
+
+    /// The caller's task around a connection ends with it, however it ends, and
+    /// not while it only waits: that is what a limit on connections counts.
+    #[tokio::test(start_paused = true)]
+    async fn the_callers_task_lasts_as_long_as_the_connection() {
+        let mut goodbye = Vec::new();
+        encode_close(&mut goodbye, Some(1000), "", Some([1, 2, 3, 4]));
+        // How it ends: the peer closes, breaks the protocol, vanishes or falls
+        // behind; or the program lets go.
+        for how in ["close", "violation", "vanish", "behind", "release"] {
+            let place = Arc::new(());
+            let (io, mut peer) = tokio::io::duplex(1024);
+            let socket = WebSocket::new(io, Vec::new(), Role::Server, Limits::default());
+            let (sender, receiver, connection) = socket.split_undriven(1000);
+            // Taken, but nothing runs yet.
+            sender.send(Message::Text("first".into())).await.unwrap();
+            assert_eq!(sender.buffered(), 5);
+            let held = place.clone();
+            let task = tokio::spawn(async move {
+                connection.await;
+                drop(held);
+            });
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            assert_eq!(sender.buffered(), 0, "{how}");
+            assert_eq!(Arc::strong_count(&place), 2, "{how}");
+            // The receiver is not read, so nothing here depends on it.
+            let mut ends = Some((sender, receiver));
+            match how {
+                "close" => peer.write_all(&goodbye).await.unwrap(),
+                "violation" => peer.write_all(&[0xff; 2]).await.unwrap(),
+                "vanish" => peer = tokio::io::duplex(1).0,
+                "behind" => {
+                    let (sender, _) = ends.as_ref().unwrap();
+                    let large = Message::Binary(vec![1; 5000].into());
+                    assert_eq!(sender.send(large.clone()).await.unwrap(), Sent::Queued);
+                    assert_eq!(sender.send(large).await.unwrap(), Sent::Dropped);
+                }
+                _ => ends = None,
+            }
+            let ended = tokio::time::timeout(2 * LAST_WORDS, task).await;
+            ended.expect(how).unwrap();
+            assert_eq!(Arc::strong_count(&place), 1, "{how}");
+            drop((peer, ends));
+        }
+    }
+
+    /// No bound on either side, which a caller may choose.
+    #[tokio::test]
+    async fn the_largest_bounds_are_none() {
+        let limits = Limits {
+            max_frame: usize::MAX,
+            max_message: usize::MAX,
+        };
+        let (io, mut peer) = tokio::io::duplex(1024);
+        let (sender, mut receiver) =
+            WebSocket::new(io, Vec::new(), Role::Server, limits).split(u64::MAX);
+        for _ in 0..3 {
+            let sent = sender.send(Message::Binary(vec![1; 5000].into())).await;
+            assert_eq!(sent.unwrap(), Sent::Queued);
+        }
+        let mut buf = Vec::new();
+        for _ in 0..3 {
+            next_event(&mut peer, Role::Client, &mut buf).await.unwrap();
+        }
+        // In two frames, so that both are added up.
+        let mut frames = Vec::new();
+        encode_frame(&mut frames, Opcode::Text, false, b"ab", Some([1, 2, 3, 4]));
+        encode_frame(
+            &mut frames,
+            Opcode::Continuation,
+            true,
+            b"c",
+            Some([4, 3, 2, 1]),
+        );
+        // Then the header of a frame of nearly 2^63 bytes: waited for, not refused.
+        frames.extend([0x82, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        frames.extend([1, 2, 3, 4]);
+        peer.write_all(&frames).await.unwrap();
+        let message = receiver.recv().await.unwrap().unwrap();
+        assert_eq!(message, Message::Text("abc".into()));
+        let soon = Duration::from_millis(50);
+        assert!(tokio::time::timeout(soon, receiver.recv()).await.is_err());
     }
 
     #[tokio::test]
