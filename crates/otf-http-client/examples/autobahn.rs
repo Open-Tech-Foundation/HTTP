@@ -18,7 +18,7 @@ async fn echo(client: &Client, port: u16, path: &str) -> Result<String, Error> {
     while let Some(Ok(message)) = rx.recv().await {
         match &message {
             Message::Close { .. } => break,
-            Message::Text(text) => last.clone_from(text),
+            Message::Text(text) => last = text.to_string(),
             Message::Binary(_) => {}
         }
         if tx.send(message).await.is_err() {

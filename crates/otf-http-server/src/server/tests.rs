@@ -1404,7 +1404,10 @@ mod websocket {
                 socket.recv().await.unwrap().unwrap(),
                 Message::Text("early".into())
             );
-            socket.send(Message::Binary(vec![5; 9])).await.unwrap();
+            socket
+                .send(Message::Binary(vec![5; 9].into()))
+                .await
+                .unwrap();
             let mut buf = Vec::new();
             assert_eq!(event(&mut io, &mut buf).await, Event::Binary(vec![5; 9]));
             let mut close = Vec::new();

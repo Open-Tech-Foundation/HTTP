@@ -33,7 +33,7 @@ HTTP client or server can use it.
 |---|---|---|
 | `otf-http-proto` | Sans-I/O state machines: header fields and dates, HTTP/1.1 (requests, responses, chunked coding), HTTP/2 (frames, HPACK, connection and streams), WebSocket framing. Later QUIC and HTTP/3 (QPACK) | nothing |
 | `otf-http-net` | Name resolution, TCP with Happy Eyeballs, proxies, TLS client and server configuration, the trust store | `tokio`, `socket2`, `rustls`, `tokio-rustls`, `aws-lc-rs`, `webpki-roots` |
-| `otf-http-ws` | One WebSocket connection after its handshake, client or server, on any stream | `-proto`, `tokio`, `aws-lc-rs`, `futures-util` |
+| `otf-http-ws` | One WebSocket connection after its handshake, client or server, on any stream | `-proto`, `tokio`, `bytes`, `aws-lc-rs`, `futures-util` |
 | `otf-http-client` | Connection pools, requests over HTTP/1.1 and HTTP/2, redirects, decompression, the WebSocket client's handshake | `-proto`, `-net`, `-ws`, `otf-compress`, `tokio`, `bytes`, `futures-util` |
 | `otf-http-server` | Server connections over HTTP/1.1 and HTTP/2, protocol choice, WebSocket upgrades | `-proto`, `-net`, `-ws`, `tokio`, `bytes`, `futures-util` |
 
@@ -210,6 +210,9 @@ a URL parser, does both.
   - at most 1 MiB of output queued per connection before reading stops.
 - **WebSocket:** upgrades from HTTP/1.1, with a maximum message size and a
   maximum of buffered outgoing bytes.
+- **A WebSocket message** shares its payload with its clones, so sending one on many
+  connections holds it once. Each connection counts its full length against its own
+  maximum of buffered bytes.
 - The application sees requests and writes responses as streams; the project
   never buffers a whole body unless a limit says so.
 

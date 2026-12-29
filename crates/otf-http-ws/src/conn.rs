@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
+use bytes::Bytes;
 use otf_http_proto::ws::{
     Decoder, Event, Limits, Opcode, Role, TOO_BIG, WsError, encode_close, encode_frame,
     is_sendable_close_code,
@@ -22,7 +23,7 @@ use otf_http_proto::ws::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 
-use crate::{Error, ErrorKind};
+use crate::{Error, ErrorKind, Text};
 
 /// The most bytes a [`WebSocketSender`] holds for a peer that does not read
 /// them: 8 MiB. That much undrained is already several messages behind on a
@@ -43,13 +44,14 @@ const CHANNEL: usize = 16;
 /// before the connection is dropped without it.
 const LAST_WORDS: Duration = Duration::from_secs(5);
 
-/// One message.
+/// One message. Clones share its payload, so sending one message on many
+/// connections holds it once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     /// A text message.
-    Text(String),
+    Text(Text),
     /// A binary message.
-    Binary(Vec<u8>),
+    Binary(Bytes),
     /// Received: the peer closed, and the close was answered. Sent: begins the
     /// closing handshake.
     Close {
@@ -160,7 +162,7 @@ impl Writer {
     fn message(&mut self, message: &Message) -> std::io::Result<()> {
         let (opcode, payload) = match message {
             Message::Text(s) => (Opcode::Text, s.as_bytes()),
-            Message::Binary(b) => (Opcode::Binary, b.as_slice()),
+            Message::Binary(b) => (Opcode::Binary, b.as_ref()),
             Message::Close { code, reason } => return self.close(*code, reason),
         };
         if !self.closed {
@@ -272,8 +274,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
                                 return None;
                             }
                         }
-                        Some(Event::Text(text)) => return Some(Ok(Message::Text(text))),
-                        Some(Event::Binary(bytes)) => return Some(Ok(Message::Binary(bytes))),
+                        Some(Event::Text(text)) => return Some(Ok(Message::Text(text.into()))),
+                        Some(Event::Binary(bytes)) => {
+                            return Some(Ok(Message::Binary(bytes.into())));
+                        }
                         Some(Event::Close { code, reason }) => {
                             // From here the connection has ended, whether or not
                             // the answer still gets out.
@@ -637,8 +641,8 @@ async fn read_frames(
                         }
                         continue;
                     }
-                    Some(Event::Text(t)) => Message::Text(t),
-                    Some(Event::Binary(b)) => Message::Binary(b),
+                    Some(Event::Text(t)) => Message::Text(t.into()),
+                    Some(Event::Binary(b)) => Message::Binary(b.into()),
                     Some(Event::Close { code, reason }) => {
                         // Completes the handshake, echoing the code and reason,
                         // so both ends report the same close.
@@ -708,6 +712,79 @@ mod tests {
         }
     }
 
+    /// A pipe's end as a split connection, bounded at `max` bytes, and the peer.
+    fn piped(max: u64) -> (WebSocketSender, WebSocketReceiver, DuplexStream) {
+        let (io, peer) = tokio::io::duplex(1024);
+        let socket = WebSocket::new(io, Vec::new(), Role::Server, Limits::default());
+        let (sender, receiver) = socket.split(max);
+        (sender, receiver, peer)
+    }
+
+    #[test]
+    fn a_cloned_message_shares_its_payload() {
+        let bytes = Bytes::from(vec![7; 1000]);
+        let at = bytes.as_ptr();
+        let message = Message::Binary(bytes);
+        let Message::Binary(clone) = message.clone() else {
+            panic!("the clone is of another kind");
+        };
+        assert_eq!(clone.as_ptr(), at);
+        let message = Message::Text("x".repeat(1000).into());
+        let (Message::Text(text), Message::Text(clone)) = (&message, message.clone()) else {
+            panic!("the clone is of another kind");
+        };
+        assert_eq!(text.as_ptr(), clone.as_ptr());
+    }
+
+    /// What is received was read into a buffer of its own, so its receiver takes
+    /// it without a copy.
+    #[tokio::test]
+    async fn a_received_message_is_taken_without_a_copy() {
+        let mut frames = masked(Opcode::Text, &[b'a'; 500]);
+        frames.extend(masked(Opcode::Binary, &[1; 500]));
+        let (io, _peer) = tokio::io::duplex(1024);
+        let mut socket = WebSocket::new(io, frames, Role::Server, Limits::default());
+        let Message::Text(text) = socket.recv().await.unwrap().unwrap() else {
+            panic!("not text");
+        };
+        let at = text.as_ptr();
+        let text = text.into_string();
+        assert_eq!((text.as_ptr(), text.len()), (at, 500));
+        let Message::Binary(bytes) = socket.recv().await.unwrap().unwrap() else {
+            panic!("not binary");
+        };
+        let at = bytes.as_ptr();
+        let bytes = Vec::from(bytes);
+        assert_eq!((bytes.as_ptr(), bytes.len()), (at, 500));
+    }
+
+    /// One message on many connections: each counts all of it against its own
+    /// bound, though they share it.
+    #[tokio::test(start_paused = true)]
+    async fn each_connection_counts_a_shared_message_in_full() {
+        let mut connections: Vec<_> = (0..3).map(|_| piped(MAX_BUFFERED)).collect();
+        // No peer reads, and the message does not fit the pipe.
+        let message = Message::Binary(vec![7; 5000].into());
+        for round in 1..=3 {
+            for (sender, _, _) in &connections {
+                sender.send(message.clone()).await.unwrap();
+                assert_eq!(sender.buffered(), 5000 * round);
+            }
+        }
+        // One peer reads; the other two connections still count everything.
+        let (_, _, peer) = &mut connections[1];
+        let mut buf = Vec::new();
+        for _ in 0..3 {
+            assert_eq!(
+                next_event(peer, Role::Client, &mut buf).await,
+                Some(Event::Binary(vec![7; 5000]))
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let counts: Vec<_> = connections.iter().map(|(s, _, _)| s.buffered()).collect();
+        assert_eq!(counts, [15_000, 0, 15_000]);
+    }
+
     #[tokio::test]
     async fn a_close_is_echoed_and_the_server_hangs_up() {
         let (io, mut peer) = tokio::io::duplex(64 * 1024);
@@ -772,7 +849,10 @@ mod tests {
         for role in [Role::Client, Role::Server] {
             let (io, mut peer) = tokio::io::duplex(64 * 1024);
             let (sender, _receiver) = split(io, Vec::new(), role);
-            sender.send(Message::Binary(vec![5; 300])).await.unwrap();
+            sender
+                .send(Message::Binary(vec![5; 300].into()))
+                .await
+                .unwrap();
             let peer_role = if role == Role::Client {
                 Role::Server
             } else {
@@ -797,7 +877,10 @@ mod tests {
         let socket = WebSocket::new(io, Vec::new(), Role::Client, Limits::default());
         let (sender, mut receiver) = socket.split(10_000);
         // One message larger than the bound is taken: the queue was empty.
-        sender.send(Message::Binary(vec![1; 50_000])).await.unwrap();
+        sender
+            .send(Message::Binary(vec![1; 50_000].into()))
+            .await
+            .unwrap();
         assert_eq!(sender.buffered(), 50_000);
         let error = sender.send(Message::Text("x".into())).await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Limit, "{error}");
@@ -820,7 +903,10 @@ mod tests {
         let (io, mut peer) = tokio::io::duplex(1024);
         let socket = WebSocket::new(io, Vec::new(), Role::Client, Limits::default());
         let (sender, _receiver) = socket.split(1000);
-        sender.send(Message::Binary(vec![1; 5000])).await.unwrap();
+        sender
+            .send(Message::Binary(vec![1; 5000].into()))
+            .await
+            .unwrap();
         // The message is on its way once its first byte arrives. Passing the
         // bound does not wait for what is still in the queue.
         let mut buf = vec![peer.read_u8().await.unwrap()];
@@ -843,7 +929,10 @@ mod tests {
         let (io, mut peer) = tokio::io::duplex(1 << 20);
         let (sender, _receiver) = split(io, Vec::new(), Role::Client);
         for _ in 0..50 {
-            sender.send(Message::Binary(vec![1; 1000])).await.unwrap();
+            sender
+                .send(Message::Binary(vec![1; 1000].into()))
+                .await
+                .unwrap();
         }
         let mut buf = Vec::new();
         for _ in 0..50 {
@@ -875,7 +964,7 @@ mod tests {
             Message::Text("after".into())
         );
         // Too large for the pipe, so it is left half written.
-        let large = Message::Binary(vec![7; 5000]);
+        let large = Message::Binary(vec![7; 5000].into());
         assert!(
             tokio::time::timeout(soon, socket.send(large))
                 .await

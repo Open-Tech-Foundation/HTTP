@@ -31,6 +31,9 @@ All notable changes to this project are recorded here. The format follows
 - `otf-http-ws`: the WebSocket connection, split out of `otf-http-client` so that
   the server can share it. `Client::websocket` now returns it with the subprotocol
   and the TLS facts beside it.
+- WebSocket messages share their payload with their clones, so one message can be
+  sent on many connections without a copy for each: `Message::Text` holds a `Text`
+  and `Message::Binary` a `Bytes` (D21).
 - `otf-http-server`, moved from ES-Runtime with its history: HTTP/1.1 and HTTP/2
   connections on one port, streamed bodies both ways, and WebSocket upgrades. The
   caller listens, and takes requests from a channel. What differs from ES-Runtime's

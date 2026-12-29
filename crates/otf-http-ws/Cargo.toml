@@ -12,6 +12,8 @@ authors.workspace = true
 otf-http-proto.workspace = true
 # Masks, and the handshake's keys (D19).
 aws-lc-rs.workspace = true
+# Payloads that clones share (D21).
+bytes.workspace = true
 futures-util.workspace = true
 # `rt` is for a split connection's task on the caller's runtime; this crate
 # builds none (D14).

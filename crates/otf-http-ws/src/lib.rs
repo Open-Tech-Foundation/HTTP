@@ -3,6 +3,8 @@
 //!
 //! - [`WebSocket`] is the connection, used by one task or
 //!   [split](WebSocket::split) between a sender and a receiver.
+//! - [`Message`] is one message. Clones share its payload, for sending it on many
+//!   connections.
 //! - [`accept_key`] and [`new_key`] are the two values a handshake proves itself
 //!   with. The handshake itself belongs to whoever speaks HTTP:
 //!   `otf-http-client` and `otf-http-server`.
@@ -16,8 +18,10 @@
 mod conn;
 mod error;
 mod key;
+mod text;
 
 pub use conn::{MAX_BUFFERED, Message, WebSocket, WebSocketReceiver, WebSocketSender};
 pub use error::{Error, ErrorKind};
 pub use key::{accept_key, new_key};
 pub use otf_http_proto::ws::{Limits, Role};
+pub use text::Text;

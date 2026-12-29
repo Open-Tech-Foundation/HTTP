@@ -305,6 +305,22 @@ of 301 cases on any agent. Its non-strict ones are messages that came together w
 violation, for which the connection is closed at once (RFC 6455 §7.1.7) without the
 echo first.
 
+## D21: A WebSocket message shares its payload
+2026-12-30, for ES-Runtime's `broadcast`, which sends one message on many
+connections. `Message::Binary` holds `bytes::Bytes`, and `Message::Text` holds our
+`Text`; cloning either copies no payload.
+- **`Text` is an `Arc<String>`** inside. It is made from a `String`, and a received
+  one is turned back into it, without a copy or a second check.
+- **`bytes`** becomes a dependency of `-ws`, as it is of `-client` and `-server`
+  (D17, D20).
+- **Not shared: the frame.** Each connection still writes the message into its own
+  output buffer, as ES-Runtime's does, because a client masks it differently for
+  each.
+
+*Rejected:* `Bytes` checked once as UTF-8, which without `unsafe` has to be checked
+again every time it is read as text; `Arc<str>`, which copies the text when it is made
+and again when it is taken out.
+
 ---
 
 ## Proposed

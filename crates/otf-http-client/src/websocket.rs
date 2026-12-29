@@ -463,8 +463,8 @@ mod tests {
         let mut socket = open.socket;
         for message in [
             Message::Text("hello".into()),
-            Message::Binary(vec![1, 2, 3]),
-            Message::Binary(vec![9; 200_000]),
+            Message::Binary(vec![1, 2, 3].into()),
+            Message::Binary(vec![9; 200_000].into()),
         ] {
             socket.send(message.clone()).await.unwrap();
             assert_eq!(socket.recv().await.unwrap().unwrap(), message);
