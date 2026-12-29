@@ -58,3 +58,8 @@ pub mod fuzzing {
     pub use crate::dns::fuzz as dns_response;
     pub use crate::proxy::fuzz as connect_answer;
 }
+
+/// The examples in this crate's README, compiled as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct Readme;

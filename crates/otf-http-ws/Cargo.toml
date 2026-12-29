@@ -1,6 +1,7 @@
 [package]
 name = "otf-http-ws"
 description = "One WebSocket connection (RFC 6455) after its handshake, client or server, on any tokio stream."
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

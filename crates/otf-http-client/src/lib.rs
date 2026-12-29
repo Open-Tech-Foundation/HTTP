@@ -80,3 +80,13 @@ pub use otf_http_ws as ws;
 pub mod fuzzing {
     pub use crate::decode::fuzz as decode;
 }
+
+/// The examples in this crate's README, compiled as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct Readme;
+
+/// And the one in the repository's README.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+pub struct RepositoryReadme;

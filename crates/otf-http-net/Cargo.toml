@@ -1,6 +1,7 @@
 [package]
 name = "otf-http-net"
 description = "Connecting for HTTP: name resolution, TCP with Happy Eyeballs, proxies, and TLS configuration with its trust store. Policy comes from the caller."
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

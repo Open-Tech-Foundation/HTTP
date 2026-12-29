@@ -3,9 +3,8 @@
 **What** the project does. Why is in [DECISIONS.md](DECISIONS.md), and when in
 [PLAN.md](PLAN.md).
 
-Status: **draft.** The code exists in ES-Runtime today and moves here milestone by
-milestone. Where this spec and ES-Runtime's current behaviour differ, the
-difference is a decision to record, not a silent change.
+Status: **pre-1.0.** The code came from ES-Runtime. Where it behaves differently from
+what ES-Runtime had, the difference is recorded in [DECISIONS.md](DECISIONS.md).
 
 ---
 

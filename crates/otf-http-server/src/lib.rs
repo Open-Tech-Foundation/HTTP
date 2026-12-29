@@ -72,3 +72,8 @@ pub use bytes;
 pub use otf_http_net as net;
 pub use otf_http_proto as proto;
 pub use otf_http_ws as ws;
+
+/// The examples in this crate's README, compiled as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct Readme;

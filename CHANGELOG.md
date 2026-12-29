@@ -62,9 +62,12 @@ All notable changes to this project are recorded here. The format follows
 - Fuzz targets for DNS responses and for a proxy's answer to `CONNECT`.
 - `tsr deny` checks what ships apart from what only tests and fuzz targets use,
   so a test-only crate cannot reach a published one.
+- A readme for each crate, and one for the project in the organisation's shape. Their
+  examples are compiled as tests.
 
 ### Changed
 
+- `otf-http-proto` is packaged without its test corpora.
 - The lock files cover every crate, at the versions tested for the first release.
 - `tsr deny` no longer lets the outside Brotli decoder ship: `otf-compress` 0.4 has its
   own.

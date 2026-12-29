@@ -27,3 +27,8 @@ pub use error::{Error, ErrorKind};
 pub use key::{accept_key, new_key};
 pub use otf_http_proto::ws::{Limits, Role};
 pub use text::Text;
+
+/// The examples in this crate's README, compiled as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct Readme;

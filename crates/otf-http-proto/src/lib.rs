@@ -27,3 +27,8 @@ pub mod h1;
 pub mod h2;
 pub mod hpack;
 pub mod ws;
+
+/// The examples in this crate's README, compiled as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct Readme;
