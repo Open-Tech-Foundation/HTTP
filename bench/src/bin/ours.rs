@@ -13,7 +13,7 @@ async fn main() {
     let tls = trust.client_config(TlsProfile::Default, &[]).unwrap();
     let client = Client::new(Connector::new(Resolver::System), tls);
     let scheme = if plan.h2 { "https" } else { "http" };
-    let target = Target::new(scheme, plan.host(), Some(plan.port), "/").unwrap();
+    let target = Target::new(scheme, plan.host(), Some(plan.port), plan.path()).unwrap();
     plan.run(|| async {
         let mut request = Request::new(Method::GET, target.clone());
         for (name, value) in HEADERS {
@@ -27,7 +27,7 @@ async fn main() {
         }
         let response = client.send(request).await.unwrap();
         assert_eq!(response.version == Version::Http2, plan.h2);
-        response.body.bytes(1 << 20).await.unwrap()
+        response.body.bytes(4 << 20).await.unwrap()
     })
     .await;
 }

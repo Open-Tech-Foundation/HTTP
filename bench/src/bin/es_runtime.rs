@@ -10,7 +10,13 @@ async fn main() {
     let trust = TrustStore::load(&[TrustSource::parse(&plan.ca).unwrap()]).unwrap();
     let client = HttpClient::new(&trust);
     let scheme = if plan.h2 { "https" } else { "http" };
-    let url = url::Url::parse(&format!("{scheme}://{}:{}/", plan.host(), plan.port)).unwrap();
+    let url = url::Url::parse(&format!(
+        "{scheme}://{}:{}{}",
+        plan.host(),
+        plan.port,
+        plan.path()
+    ))
+    .unwrap();
     plan.run(|| async {
         let mut request = Outbound::get(url.clone());
         request.headers = HEADERS
@@ -22,7 +28,7 @@ async fn main() {
             request.body = Body::Stream(futures_util::stream::iter(pieces).boxed());
         }
         let response = client.send(request).await.unwrap();
-        response.bytes(1 << 20).await.unwrap()
+        response.bytes(4 << 20).await.unwrap()
     })
     .await;
 }

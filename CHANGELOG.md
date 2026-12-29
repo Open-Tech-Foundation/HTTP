@@ -55,3 +55,6 @@ All notable changes to this project are recorded here. The format follows
 
 - `otf-http-client` needs `otf-compress` 0.4, the first release whose decoders can
   refuse bytes after the end of a body.
+- `otf-http-client` decodes a body only as it is read, in all four codings. A few
+  bytes of Brotli could expand to some tens of MiB at once.
+- `tsr bench:client` also fetches a compressed body.

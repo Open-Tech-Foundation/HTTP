@@ -214,9 +214,10 @@ Decoding, through `otf-compress`:
 - **A decoded body stops at 1 GiB** unless the request says otherwise. There was no
   limit. Bodies are streamed, so this bounds a bomb's cost and not memory.
 - **Bytes after the end** of a `gzip` or `deflate` body are an error.
-- **Bodies are decoded in small slices,** since a decoder returns all that its
-  input expands to. That bounds one step to about 256 KiB for `gzip` and
-  `deflate`, 2 MiB for `zstd` and some tens of MiB for `br`.
+- **Bodies are decoded into a 64 KiB buffer,** and no further until that is read
+  (`decode_into`, since `otf-compress` 0.4). However far a body expands, a decoder
+  holds its window, at most 16 MiB for `br` and never more than the limit, and
+  about one block.
 
 Connections:
 - **Idle connections close** at 90 s. They were only dropped when next looked for.

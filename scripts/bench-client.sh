@@ -6,6 +6,7 @@
 #
 #   get     small GETs, one after another     the cost of one exchange
 #   100x    small GETs, 100 at a time         parallel connections, or streams
+#   gzip    1 MiB of text, compressed         decoding
 #   upload  streamed 4 MiB POSTs, in turn     request bodies
 #
 # Each over HTTP/1.1 in the clear and HTTP/2 over TLS. Server and clients have
@@ -64,7 +65,7 @@ from resource import RUSAGE_CHILDREN, getrusage
 rounds, ca, h1, h2 = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 CLIENTS = {"ES-Runtime": "es_runtime", "otf-http": "ours"}
 # name: (workload, at a time, requests)
-WORK = {"get": ("get", 1, 4000), "100x": ("get", 100, 20000), "upload": ("upload", 1, 200)}
+WORK = {"get": ("get", 1, 4000), "100x": ("get", 100, 20000), "gzip": ("gzip", 1, 150), "upload": ("upload", 1, 200)}
 
 
 def run(binary, protocol, port, workload, width, count):

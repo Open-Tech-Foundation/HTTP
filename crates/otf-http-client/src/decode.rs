@@ -1,18 +1,16 @@
 //! Decoding a response body's content coding, through `otf-compress` (D9).
 //!
-//! A body is decoded as it is read and handed on in pieces, so its size does
-//! not matter to memory. What a hostile one can do is expand: a decoder returns
-//! everything the bytes it is given expand to, at once, and a few bytes of
-//! Zstandard or Brotli are megabytes. So the input goes in by small slices
-//! ([`Coding::slice`]), and the whole output is held to the request's limit.
+//! A body is decoded as it is read, into a buffer that is handed on whenever it
+//! is full, so neither its size nor how far a few bytes of it expand matters to
+//! memory: a decoder holds its window and about one block. The whole output is
+//! held to the request's limit.
 
-use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use futures_util::Stream;
-use otf_compress::{brotli, gzip, zlib, zstd};
+use otf_compress::{Status, brotli, gzip, zlib, zstd};
 
 use crate::types::header;
 use crate::{Error, ErrorKind, HeaderMap, Method, StatusCode};
@@ -119,18 +117,6 @@ impl Coding {
             Coding::Zstd => "zstd",
         }
     }
-
-    /// How many bytes go into the decoder at once, which bounds what comes out
-    /// at once: about 256 KiB for DEFLATE, which expands 1,032 times at most;
-    /// 2 MiB for Zstandard, whose blocks are 128 KiB from 4 bytes; some tens of
-    /// MiB for Brotli, whose blocks are 16 MiB from about 14.
-    fn slice(self) -> usize {
-        match self {
-            Coding::Gzip | Coding::Deflate => 256,
-            Coding::Zstd => 64,
-            Coding::Brotli => 32,
-        }
-    }
 }
 
 enum Format {
@@ -146,11 +132,16 @@ pub(crate) struct Decoder {
     format: Format,
     limit: usize,
     input: Bytes,
+    /// Whether the decoder has more to give, output or an error, without more
+    /// input.
+    more: bool,
     /// Whether any input has come. A body of nothing decodes to nothing,
     /// rather than failing as a stream cut short.
     started: bool,
-    output: VecDeque<Bytes>,
-    held: usize,
+    /// [`DECODED_CHUNK`] bytes, once there is something to decode.
+    buffer: Vec<u8>,
+    /// How much of `buffer` is decoded and not handed over.
+    filled: usize,
 }
 
 impl Decoder {
@@ -168,9 +159,10 @@ impl Decoder {
             format,
             limit,
             input: Bytes::new(),
+            more: false,
             started: false,
-            output: VecDeque::new(),
-            held: 0,
+            buffer: Vec::new(),
+            filled: 0,
         }
     }
 
@@ -182,44 +174,61 @@ impl Decoder {
 
     /// The next piece of the decoded body, `None` when more input is needed.
     pub(crate) fn next(&mut self) -> Result<Option<Bytes>, Error> {
-        while self.held < DECODED_CHUNK && !self.input.is_empty() {
-            let slice = self
-                .input
-                .split_to(self.coding.slice().min(self.input.len()));
-            let decoded = match &mut self.format {
-                Format::Gzip(d) => d.push(&slice),
-                Format::Deflate(d) => d.push(&slice),
-                Format::Brotli(d) => d.push(&slice),
-                Format::Zstd(d) => d.push(&slice),
-            };
-            if let Err(e) = self.keep(decoded) {
+        while self.filled < DECODED_CHUNK && (self.more || !self.input.is_empty()) {
+            if let Err(e) = self.step() {
                 // The rest is never looked at: the error ends the body.
                 self.input = Bytes::new();
+                self.more = false;
                 return Err(e);
             }
         }
         Ok(self.piece())
     }
 
-    /// The input is over. [`next`](Self::next) then gives what is left.
+    /// Decodes into what room the buffer has.
+    fn step(&mut self) -> Result<(), Error> {
+        self.buffer.resize(DECODED_CHUNK, 0);
+        let room = self.buffer.get_mut(self.filled..).unwrap_or_default();
+        let progress = match &mut self.format {
+            Format::Gzip(d) => d.decode_into(&self.input, room),
+            Format::Deflate(d) => d.decode_into(&self.input, room),
+            Format::Brotli(d) => d.decode_into(&self.input, room),
+            Format::Zstd(d) => d.decode_into(&self.input, room),
+        }
+        .map_err(|e| self.failure(&e))?;
+        self.filled += progress.produced;
+        self.input.advance(progress.consumed);
+        self.more = progress.status == Status::NeedsOutput;
+        if progress.status == Status::Finished && !self.input.is_empty() {
+            let name = self.coding.name();
+            return Err(Error::new(
+                ErrorKind::Protocol,
+                format!("the response's {name} body is followed by other bytes"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The input is over, and [`next`](Self::next) has no more to give.
     pub(crate) fn end(&mut self) -> Result<(), Error> {
         if !self.started {
             return Ok(());
         }
-        let decoded = match &mut self.format {
+        // Nothing is left to come out: `next` has asked for all of it.
+        match &mut self.format {
             Format::Gzip(d) => d.finish(),
             Format::Deflate(d) => d.finish(),
             Format::Brotli(d) => d.finish(),
             Format::Zstd(d) => d.finish(),
-        };
-        self.keep(decoded)
+        }
+        .map(|_| ())
+        .map_err(|e| self.failure(&e))
     }
 
-    fn keep(&mut self, decoded: Result<Vec<u8>, otf_compress::Error>) -> Result<(), Error> {
-        use otf_compress::ErrorKind::LimitExceeded;
+    fn failure(&self, e: &otf_compress::Error) -> Error {
         let name = self.coding.name();
-        let decoded = decoded.map_err(|e| match e.kind() {
-            LimitExceeded => Error::new(
+        match e.kind() {
+            otf_compress::ErrorKind::LimitExceeded => Error::new(
                 ErrorKind::Limit,
                 format!(
                     "the response's {name} body passes a limit (it may decode to {} bytes): {e}",
@@ -230,41 +239,22 @@ impl Decoder {
                 ErrorKind::Protocol,
                 format!("the response's {name} body is not valid: {e}"),
             ),
-        })?;
-        self.held += decoded.len();
-        if !decoded.is_empty() {
-            self.output.push_back(Bytes::from(decoded));
         }
-        Ok(())
     }
 
-    /// Up to [`DECODED_CHUNK`] of what is held: small outputs joined, a large
-    /// one split without copying.
+    /// What the buffer has. A small piece is copied out, so that it does not
+    /// keep a whole buffer alive; a large one takes the buffer with it.
     fn piece(&mut self) -> Option<Bytes> {
-        let first = self.output.front_mut()?;
-        let piece = if first.len() >= DECODED_CHUNK {
-            let piece = first.split_to(DECODED_CHUNK);
-            if first.is_empty() {
-                self.output.pop_front();
-            }
-            piece
-        } else if self.output.len() == 1 {
-            self.output.pop_front()?
-        } else {
-            let mut joined = Vec::with_capacity(self.held.min(DECODED_CHUNK));
-            while joined.len() < DECODED_CHUNK
-                && let Some(next) = self.output.front_mut()
-            {
-                let room = DECODED_CHUNK - joined.len();
-                joined.extend_from_slice(&next.split_to(room.min(next.len())));
-                if next.is_empty() {
-                    self.output.pop_front();
-                }
-            }
-            Bytes::from(joined)
-        };
-        self.held -= piece.len();
-        Some(piece)
+        let filled = std::mem::take(&mut self.filled);
+        if filled == 0 {
+            return None;
+        }
+        if filled < DECODED_CHUNK / 2 {
+            return self.buffer.get(..filled).map(Bytes::copy_from_slice);
+        }
+        let mut piece = std::mem::take(&mut self.buffer);
+        piece.truncate(filled);
+        Some(Bytes::from(piece))
     }
 }
 
@@ -479,7 +469,7 @@ pub(crate) mod tests {
     /// noise or a second stream.
     #[tokio::test]
     async fn bytes_after_the_end_of_a_body_are_an_error() {
-        for coding in [Coding::Gzip, Coding::Deflate] {
+        for coding in [Coding::Gzip, Coding::Deflate, Coding::Brotli] {
             let body = encode(coding.name(), b"whole");
             for more in [&b"x"[..], &body] {
                 for cut in [1, 1000] {
@@ -492,27 +482,40 @@ pub(crate) mod tests {
         }
     }
 
-    /// Under a high limit a bomb still comes out a slice's worth at a time: the
-    /// decoder never holds the whole of it.
+    /// A bomb that arrives in one read is still decoded a buffer at a time, and
+    /// no further than what is asked for.
     #[test]
-    fn a_bomb_is_never_held_whole() {
-        let zeros = vec![0u8; 256 << 20];
-        for (coding, most) in [
-            (Coding::Gzip, 512 << 10),
-            (Coding::Deflate, 512 << 10),
-            (Coding::Zstd, 3 << 20),
-            (Coding::Brotli, 64 << 20),
-        ] {
+    fn a_bomb_is_decoded_only_as_it_is_read() {
+        let zeros = vec![0u8; 64 << 20];
+        for coding in CODINGS {
             let mut decoder = Decoder::new(coding, usize::MAX);
-            decoder.feed(Bytes::from(encode(coding.name(), &zeros)));
-            let (mut total, mut held) = (0, 0);
+            let bomb = Bytes::from(encode(coding.name(), &zeros));
+            decoder.feed(bomb.clone());
+            assert_eq!(decoder.next().unwrap().unwrap().len(), DECODED_CHUNK);
+            assert!(!decoder.input.is_empty() || decoder.more, "{coding:?}");
+            let mut total = DECODED_CHUNK;
             while let Some(piece) = decoder.next().unwrap() {
-                held = held.max(decoder.held + piece.len());
+                assert!(piece.len() <= DECODED_CHUNK && decoder.filled == 0);
                 total += piece.len();
             }
             decoder.end().unwrap();
             assert_eq!(total, zeros.len(), "{coding:?}");
-            assert!(held <= most, "{coding:?} held {held} bytes");
+        }
+    }
+
+    /// The limit is exact: a body of just that size is whole, and one a byte
+    /// larger is not.
+    #[tokio::test]
+    async fn the_limit_is_exact() {
+        let plain = text(200_000);
+        for coding in CODINGS {
+            let body = encode(coding.name(), &plain);
+            let (pieces, error) = decode(coding, plain.len(), &body, body.len()).await;
+            assert!(error.is_none(), "{coding:?}: {error:?}");
+            assert_eq!(pieces.concat(), plain);
+            let (pieces, error) = decode(coding, plain.len() - 1, &body, body.len()).await;
+            assert_eq!(error.unwrap().kind(), ErrorKind::Limit, "{coding:?}");
+            assert!(pieces.concat().len() < plain.len());
         }
     }
 

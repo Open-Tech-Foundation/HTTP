@@ -167,7 +167,7 @@ a URL parser, does both.
   and `Accept-Encoding` unless the request has its own. A request with a `Range`,
   or that decodes nothing, asks for `identity`.
 - **Decompression:** `gzip` (and `x-gzip`), `deflate`, `br` and `zstd`, through
-  `otf-compress`, each with a limit on output ([§8](#8-limits)). A body that is
+  `otf-compress`, each with a limit on output ([§8](#8-limits)). A body is decoded only as it is read. A body that is
   damaged, cut short or followed by other bytes is an error, and so is a second
   `gzip` member. A body in several codings or an unknown one is passed on as it came.
 - **Bodies** stream both ways; a response body is a stream of byte chunks, with

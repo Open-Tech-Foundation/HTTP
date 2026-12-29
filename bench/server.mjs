@@ -5,10 +5,21 @@
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createSecureServer } from "node:http2";
+import { gzipSync } from "node:zlib";
 
 const [h1, h2, cert, key] = process.argv.slice(2);
 
+// The same as `text` in src/lib.rs.
+const lines = Array.from({ length: 100_000 }, (_, i) => `line ${(i * 7919) % 100_003}\n`);
+const gzipped = gzipSync(lines.join(""));
+
 function answer(request, response) {
+  if (request.url === "/gzip") {
+    response.setHeader("content-type", "text/plain");
+    response.setHeader("content-encoding", "gzip");
+    response.end(gzipped);
+    return;
+  }
   if (request.method !== "POST") {
     response.setHeader("content-type", "text/plain");
     response.end("Hello, World!");

@@ -24,6 +24,8 @@ pub struct Plan {
     pub ca: String,
     /// Streamed uploads rather than `GET`s.
     pub upload: bool,
+    /// A `GET` answered with [`text`] in `gzip`, rather than a few bytes.
+    pub gzip: bool,
     /// Requests in flight at a time.
     pub width: usize,
     /// Requests in all.
@@ -34,13 +36,14 @@ impl Plan {
     pub fn read() -> Plan {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let [protocol, port, ca, workload, width, count] = &args[..] else {
-            panic!("usage: <h1|h2> <port> <ca.pem> <get|upload> <width> <count>");
+            panic!("usage: <h1|h2> <port> <ca.pem> <get|gzip|upload> <width> <count>");
         };
         Plan {
             h2: protocol == "h2",
             port: port.parse().unwrap(),
             ca: ca.clone(),
             upload: workload == "upload",
+            gzip: workload == "gzip",
             width: width.parse().unwrap(),
             count: count.parse().unwrap(),
         }
@@ -51,10 +54,16 @@ impl Plan {
         if self.h2 { "localhost" } else { "127.0.0.1" }
     }
 
+    pub fn path(&self) -> &'static str {
+        if self.gzip { "/gzip" } else { "/" }
+    }
+
     /// The body every answer must have.
     pub fn expected(&self) -> Vec<u8> {
         if self.upload {
             (PIECES * PIECE).to_string().into_bytes()
+        } else if self.gzip {
+            text()
         } else {
             b"Hello, World!".to_vec()
         }
@@ -74,6 +83,12 @@ impl Plan {
         }
         println!("MS={:.1}", started.elapsed().as_secs_f64() * 1e3);
     }
+}
+
+/// What `server.mjs` compresses: a little over 1 MiB of lines.
+pub fn text() -> Vec<u8> {
+    let lines = (0..100_000).map(|i| format!("line {}\n", i * 7919 % 100_003));
+    lines.collect::<String>().into_bytes()
 }
 
 pub fn piece() -> Vec<u8> {
