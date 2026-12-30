@@ -1,0 +1,6 @@
+# The repository is LF, and a Windows checkout stays LF: the test corpora and
+# certificates are compared as they are, and rustfmt checks line endings.
+* text=auto eol=lf
+
+# Fuzz seeds are inputs, byte for byte.
+fuzz/seeds/** -text

@@ -1,0 +1,85 @@
+adapters = ["crates.io"]
+tag_format = "{name}@{version}"
+provider = "github"
+default_branch = "main"
+changelog_strategy = "curated"
+changelog_scope = "root"
+github_release_notes = "curated-changelog"
+
+[hooks]
+
+# Changes here never reach a published crate's code (docs, tests, examples),
+# so on their own they need no release.
+[publish.ignore_paths]
+otf-http-proto = [
+    "**/*.md",
+    "**/tests/**",
+    "**/examples/**",
+]
+otf-http-net = [
+    "**/*.md",
+    "**/tests/**",
+    "**/examples/**",
+]
+otf-http-ws = [
+    "**/*.md",
+    "**/tests/**",
+    "**/examples/**",
+]
+otf-http-client = [
+    "**/*.md",
+    "**/tests/**",
+    "**/examples/**",
+]
+otf-http-server = [
+    "**/*.md",
+    "**/tests/**",
+    "**/examples/**",
+]
+
+# In dependency order: proto and net need no sibling; ws needs proto; client and
+# server need all three. The fuzz and bench crates are `publish = false`.
+[[package]]
+name = "otf-http-proto"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "crates/otf-http-proto/Cargo.toml"
+
+[[package]]
+name = "otf-http-net"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "crates/otf-http-net/Cargo.toml"
+
+[[package]]
+name = "otf-http-ws"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "crates/otf-http-ws/Cargo.toml"
+
+[[package]]
+name = "otf-http-client"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "crates/otf-http-client/Cargo.toml"
+
+[[package]]
+name = "otf-http-server"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "crates/otf-http-server/Cargo.toml"

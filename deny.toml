@@ -1,0 +1,96 @@
+# cargo-deny: the supply-chain gate for what ships. Run as `tsr deny`.
+# Dev-dependencies and the fuzz targets are held to deny-dev.toml instead.
+
+[graph]
+exclude-dev = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+# The project ships under Apache-2.0. A licence is added here when a dependency
+# first brings it, and only one already on ES-Runtime's allowlist, so nothing
+# we add can fail its gate.
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0",
+    # tokio and what it brings.
+    "MIT",
+    # aws-lc, rustls-webpki and untrusted.
+    "ISC",
+    # subtle, and parts of aws-lc.
+    "BSD-3-Clause",
+    # The Mozilla root certificates, which are data.
+    "CDLA-Permissive-2.0",
+]
+# Our own crates are not published yet; they carry the workspace licence.
+private = { ignore = false }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between our own crates carry a version, so they are not
+# wildcards.
+allow-wildcard-paths = true
+# Only these crates may be in the graph; any other fails, which is what keeps
+# out the test-only crates (D13) and everything docs/DECISIONS.md rejects (hyper,
+# h2, httparse, tungstenite, flate2, brotli, the platform verifier). What these
+# bring with them is listed when a milestone first uses them, so each new crate
+# is a reviewed line.
+allow = [
+    "otf-http-proto",
+    "otf-http-net",
+    "otf-http-client",
+    "otf-http-ws",
+    "otf-http-server",
+    # D2: the only I/O dependency, and what it brings.
+    "tokio",
+    "bytes",
+    "libc",
+    "mio",
+    "pin-project-lite",
+    "wasi",
+    "windows-link",
+    "windows-sys",
+    # D14: the TCP keepalive time. tokio brings it too.
+    "socket2",
+    # D6: TLS, and what it brings.
+    "rustls",
+    "tokio-rustls",
+    "aws-lc-rs",
+    "once_cell",
+    "rustls-pki-types",
+    "rustls-webpki",
+    "subtle",
+    "untrusted",
+    "zeroize",
+    # aws-lc's C code, and what builds it (not in the result).
+    "aws-lc-sys",
+    "cc",
+    "cfg-if",
+    "cmake",
+    "dunce",
+    "find-msvc-tools",
+    "getrandom",
+    "jobserver",
+    "pkg-config",
+    "r-efi",
+    "shlex",
+    # D7: the bundled Mozilla roots.
+    "webpki-roots",
+    # D9: decompression.
+    "otf-compress",
+    # D17: body streams, and what they bring.
+    "futures-util",
+    "futures-core",
+    "futures-task",
+    "slab",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

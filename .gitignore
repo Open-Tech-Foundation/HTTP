@@ -22,3 +22,15 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# cargo-fuzz working state; seeds live in fuzz/seeds.
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
+/fuzz/target/
+
+# The whole hpack-test-case corpus, fetched by scripts/fetch-hpack-test-case.sh.
+/crates/otf-http-proto/tests/corpus/hpack-test-case-full/
+
+# The benchmark's build.
+/bench/target/

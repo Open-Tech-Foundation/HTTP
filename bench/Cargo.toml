@@ -1,0 +1,29 @@
+# Our client, server and WebSocket broadcast against the crates most used for the
+# same: `tsr bench:client`, `tsr bench:server` and `tsr bench:ws-broadcast`. Never
+# published, and not part of the workspace, so what it compares with is never in the
+# graph of what ships (D25). Cargo.lock says which versions were measured.
+[package]
+name = "otf-http-bench"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+otf-http-client = { path = "../crates/otf-http-client" }
+otf-http-net = { path = "../crates/otf-http-net" }
+otf-http-server = { path = "../crates/otf-http-server" }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+# What ours is compared with.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "tokio"] }
+reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "rustls", "stream"] }
+tokio-tungstenite = "0.30"
+
+[profile.release]
+debug = false

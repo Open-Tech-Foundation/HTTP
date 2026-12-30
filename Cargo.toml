@@ -1,0 +1,67 @@
+# Virtual workspace root for otf-http. The crates and what each may depend on
+# are in docs/SPEC.md §2.
+[workspace]
+resolver = "3"
+members = [
+    "crates/otf-http-client",
+    "crates/otf-http-net",
+    "crates/otf-http-proto",
+    "crates/otf-http-server",
+    "crates/otf-http-ws",
+]
+# cargo-fuzz needs its own workspace: it builds with sanitizer flags on nightly.
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# The organisation's one Rust version, as in Fonts, 2D-Engine and Typeset.
+rust-version = "1.98.1"
+license = "Apache-2.0"
+repository = "https://github.com/Open-Tech-Foundation/HTTP"
+authors = ["Open Tech Foundation <https://opentechf.org> and its contributors"]
+
+[workspace.dependencies]
+otf-http-net = { path = "crates/otf-http-net", version = "0.1.0" }
+otf-http-ws = { path = "crates/otf-http-ws", version = "0.1.0" }
+otf-http-proto = { path = "crates/otf-http-proto", version = "0.1.0" }
+# Decompression (D9): the codings HTTP uses, and no others.
+otf-compress = { version = "0.4", default-features = false, features = ["brotli", "gzip", "zstd"] }
+# The client's body chunks and streams (D17). tokio brings `bytes` too.
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# TLS (D6). aws-lc-rs is also the source of random DNS query ids (D14).
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
+# The bundled Mozilla roots (D7).
+webpki-roots = "1.0"
+# I/O (D2).
+tokio = { version = "1.53", default-features = false, features = ["net", "time", "io-util"] }
+# Sets the TCP keepalive time (D14).
+socket2 = "0.6"
+# Test-only: certificates and revocation lists (D14).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
+# Test-only: reads the hpack-test-case corpus (D13).
+serde_json = "1.0.157"
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+# Set by cargo-fuzz: the entry points only fuzz targets use.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[workspace.lints.clippy]
+# Bad bytes from a peer are an error, never a panic (docs/SPEC.md §8). Tests
+# opt back in through clippy.toml, where an unwrap is the assertion.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# The decoders' tests go through hundreds of MiB, which takes minutes otherwise.
+[profile.dev.package.otf-compress]
+opt-level = 3

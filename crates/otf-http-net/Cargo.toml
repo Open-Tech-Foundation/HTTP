@@ -1,0 +1,27 @@
+[package]
+name = "otf-http-net"
+description = "Connecting for HTTP: name resolution, TCP with Happy Eyeballs, proxies, and TLS configuration with its trust store. Policy comes from the caller."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+rustls.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+# Test-only: certificates and revocation lists for the TLS tests (D14).
+rcgen.workspace = true
+# `test-util` is the paused clock the connection race is tested on.
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

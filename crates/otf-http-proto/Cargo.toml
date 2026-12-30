@@ -1,0 +1,22 @@
+[package]
+name = "otf-http-proto"
+description = "HTTP/1.1, HTTP/2 (HPACK) and WebSocket as sans-I/O state machines, for clients and servers. No I/O, no dependencies, no unsafe."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+# Integration tests and their corpora stay in the repository, the only place they
+# run: with the whole HPACK corpus fetched they are 66 MB.
+exclude = ["tests"]
+
+[dependencies]
+
+[dev-dependencies]
+# Reads the hpack-test-case corpus's JSON stories. Test-only.
+serde_json.workspace = true
+
+[lints]
+workspace = true

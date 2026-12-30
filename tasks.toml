@@ -1,0 +1,90 @@
+# tasks.toml — the workspace root anchor and config for `tsr`.
+# Docs: https://tsr.opentechf.org/docs
+#
+# Every command CI runs is a task here, so what runs on a machine and what runs
+# in a workflow cannot drift. CI installs tsr and calls `tsr <task>`.
+#
+#   tsr --list            what there is
+#   tsr ci                what a pull request must pass
+#   tsr <task> --dry-run  print the command, run nothing
+
+# Warnings are failures. The lint policy lives in the workspace manifest; this
+# makes it binding rather than advisory, locally exactly as in CI.
+[env]
+RUSTFLAGS = "-D warnings"
+
+[tasks.fmt]
+run = "cargo fmt --all --check"
+
+[tasks.clippy]
+run = "cargo clippy --workspace --all-targets"
+
+# Unit, integration and documentation tests.
+[tasks.test]
+run = "cargo test --workspace"
+
+# `missing_docs = "deny"` fails an undocumented public item; this also catches
+# broken intra-doc links.
+[tasks.doc]
+run = "cargo doc --workspace --no-deps"
+env = { RUSTDOCFLAGS = "-D warnings" }
+
+# The declared `rust-version` is a promise about consuming the library, so it
+# is checked without dev-dependencies.
+[tasks.msrv]
+run = "rustup toolchain install 1.98.1 --profile minimal && cargo +1.98.1 check --workspace"
+
+# Advisories, licences, sources, and the only crates allowed to ship (deny.toml).
+# Then the same, looser, for what never ships: tests and fuzz targets.
+[tasks.deny]
+run = "cargo deny check && cargo deny check --config deny-dev.toml && cargo deny --manifest-path fuzz/Cargo.toml check --config deny-dev.toml"
+
+# Fetches the whole hpack-test-case corpus (about 70 MB, ignored by git) at the
+# vendored revision.
+[tasks."corpus:hpack"]
+run = "./scripts/fetch-hpack-test-case.sh"
+
+# Every story of every encoder in that corpus, and its raw headers through our
+# encoder and back. `tsr test` runs the vendored subset.
+[tasks."test:hpack"]
+deps = ["corpus:hpack"]
+run = "cargo test -p otf-http-proto --test hpack_test_case -- --nocapture"
+
+# Fails if HPACK's tables or the RFC 7541 vectors are not what the RFC's text
+# gives. Downloads the RFC.
+[tasks."hpack:check"]
+run = "./scripts/check-hpack-tables.sh"
+
+# A short run per target: a regression gate, not a discovery campaign. Needs
+# cargo-fuzz and nightly.
+[tasks.fuzz]
+run = "./scripts/fuzz.sh"
+
+# Our client against reqwest; needs node and openssl. What the benchmarks measured is
+# in docs/BENCHMARKS.md.
+[tasks."bench:client"]
+run = "./scripts/bench-client.sh"
+
+# Our server against hyper; needs oha (cargo install oha).
+[tasks."bench:server"]
+run = "./scripts/bench-server.sh"
+
+# One WebSocket message to 1,000 connections, shared and copied, and
+# tokio-tungstenite's. Waits for an idle machine, and fails without one.
+[tasks."bench:ws-broadcast"]
+run = "./scripts/bench-ws-broadcast.sh"
+
+# HTTP/2 conformance of the server, over TLS and in the clear. Downloads h2spec.
+[tasks.h2spec]
+run = "./scripts/h2spec.sh"
+
+# WebSocket conformance, client and server. Needs docker or podman, and downloads
+# Autobahn's image.
+[tasks.autobahn]
+run = "./scripts/autobahn.sh"
+
+# What a pull request must pass, needing nothing beyond a Rust toolchain.
+# `msrv`, `deny`, `test:hpack`, `hpack:check`, `h2spec`, `autobahn` and `fuzz` need extra tools or a
+# download and run as their own CI jobs.
+[tasks.ci]
+deps = ["fmt", "clippy", "test", "doc"]

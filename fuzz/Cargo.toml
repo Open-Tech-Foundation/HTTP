@@ -1,0 +1,103 @@
+[package]
+name = "otf-http-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: cargo-fuzz builds on nightly with sanitizer flags, which
+# must not leak into the main workspace's build.
+[workspace]
+
+[dependencies]
+# Dev-only fuzzing runtime, never shipped.
+libfuzzer-sys = "0.4"
+# Writes the coded bodies the decoder is tried on.
+otf-compress = { version = "0.4", features = ["brotli-encode"] }
+otf-http-client = { path = "../crates/otf-http-client" }
+otf-http-net = { path = "../crates/otf-http-net" }
+otf-http-proto = { path = "../crates/otf-http-proto" }
+otf-http-server = { path = "../crates/otf-http-server" }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "test-util"] }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "http_h1_request"
+path = "fuzz_targets/http_h1_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_h1_response"
+path = "fuzz_targets/http_h1_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_h1_chunked"
+path = "fuzz_targets/http_h1_chunked.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hpack"
+path = "fuzz_targets/hpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_frame"
+path = "fuzz_targets/h2_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_server"
+path = "fuzz_targets/h2_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_frame"
+path = "fuzz_targets/ws_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_connect"
+path = "fuzz_targets/proxy_connect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_conn"
+path = "fuzz_targets/server_conn.rs"
+test = false
+doc = false
+bench = false

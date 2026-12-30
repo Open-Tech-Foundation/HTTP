@@ -1,0 +1,15 @@
+OTF HTTP
+Copyright (c) 2026 Open Tech Foundation <https://opentechf.org> and contributors
+
+The HTTP/1.1 parser's tests read test cases from llhttp
+(crates/otf-http-proto/tests/corpus/llhttp), Copyright (c) 2018 Fedor Indutny,
+licensed under the MIT license (https://github.com/nodejs/llhttp). Test data
+only; not part of any binary. Its LICENSE is kept beside it.
+
+The HPACK tests read header sequences from hpack-test-case
+(crates/otf-http-proto/tests/corpus/hpack-test-case), Copyright (c) 2013 HTTP/2
+Japan Community, licensed under the MIT license
+(https://github.com/http2jp/hpack-test-case). Test data only; not part of any
+binary. Its LICENSE is kept beside it. HPACK's static table and Huffman code,
+and the RFC 7541 Appendix C test vectors, are generated from the text of
+RFC 7541 by scripts/gen-hpack-tables.py.
