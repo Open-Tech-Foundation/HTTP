@@ -72,16 +72,16 @@ CPU time per request, ours ÷ theirs, so **under 1 is less than theirs**:
 
 | Workload | Client, against `reqwest` 0.13 | Server, against `hyper` 1.13 |
 | --- | --- | --- |
-| HTTP/1.1 small GET | 0.48 | 1.11 |
-| HTTP/1.1, 100 at a time | 0.49 | 0.94 |
-| HTTP/1.1 upload | 0.59 | 1.73 |
-| HTTP/2 small GET | 0.90 | 0.89 |
-| HTTP/2, 100 at a time | 0.53 | 0.86 |
-| HTTP/2 upload | 0.71 | 1.31 |
+| HTTP/1.1 small GET | 0.44 | 1.08 |
+| HTTP/1.1, 100 at a time | 0.43 | 1.15 |
+| HTTP/1.1 upload | 0.57 | 1.49 |
+| HTTP/2 small GET | 0.90 | 0.83 |
+| HTTP/2, 100 at a time | 0.50 | 0.92 |
+| HTTP/2 upload | 0.72 | 1.33 |
 
-Our server is still behind `hyper` on uploads, and on large HTTP/1.1 downloads. Every
-row, the method and the commands to repeat it are in
-[BENCHMARKS.md](docs/BENCHMARKS.md).
+Our server is still behind `hyper` over HTTP/1.1 and on uploads, and our WebSocket
+broadcast is about 18% slower than `tokio-tungstenite`'s. Every row, the method and the
+commands to repeat it are in [BENCHMARKS.md](docs/BENCHMARKS.md).
 
 HTTP is new, and the others have years of use behind them. What it adds is one set
 of crates where every decision that reaches outside the process is the caller's.

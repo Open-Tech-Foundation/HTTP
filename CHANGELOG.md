@@ -53,7 +53,7 @@ All notable changes to this project are recorded here. The format follows
   WebSocket conformance suites, in CI too.
 - `tsr bench:client`, `tsr bench:server` and `tsr bench:ws-broadcast` compare with
   `reqwest`, `hyper` and `tokio-tungstenite`, and need no other repository (D25).
-  The results are in `docs/BENCHMARKS.md`.
+  The results, taken on an idle machine, are in `docs/BENCHMARKS.md`.
 - A fuzz target for whole server connections.
 - An example that fetches a page.
 - A fuzz target for decoding response bodies.

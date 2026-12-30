@@ -3,7 +3,7 @@
 Our crates against the ones most used for the same work, on one machine with one
 command each. Why these: [D24 and D25](DECISIONS.md).
 
-**Measured:** 2026-12-30 · commit `ccd8f48` · Intel Core i7-8700K @ 3.70 GHz, 12 threads ·
+**Measured:** 2026-12-30 · commit `a989f0d` · Intel Core i7-8700K @ 3.70 GHz, 12 threads ·
 Linux 6.12 · rustc 1.100.1, release build
 
 | Compared with | Version | For |
@@ -39,11 +39,7 @@ machine's.
 - **Middle half** is where the middle half of the rounds' CPU ratios lie. A range that
   holds 1.00 is no difference.
 - Everything runs over loopback, so no network's delay is in here.
-
-> [!NOTE]
-> The client and server were measured while other programs used the disk (load average
-> about 12). The processor was mostly free, and a short earlier run gave the same
-> picture, but an idle machine would give cleaner numbers.
+- **Load:** each of the three started at a load average under 1.
 
 ## Client against reqwest
 
@@ -51,14 +47,14 @@ The same requests to the same server, Node's own; 15 rounds.
 
 | Workload | Wall ms: reqwest | otf-http | Ratio | CPU µs/request: reqwest | otf-http | Ratio | Middle half |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **HTTP/1.1** small GET | 268 | 194 | 0.72 | 48.9 | 23.5 | **0.48** | 0.45–0.49 |
-| 100 at a time | 607 | 511 | 0.95 | 42.6 | 18.3 | **0.49** | 0.44–0.53 |
-| 1 MiB of text in gzip | 475 | 280 | 0.57 | 3130.6 | 2018.2 | **0.61** | 0.57–0.63 |
-| 4 MiB streamed upload | 445 | 303 | 0.73 | 2097.4 | 1175.8 | **0.59** | 0.56–0.62 |
-| **HTTP/2** small GET | 668 | 559 | 0.87 | 101.9 | 90.8 | **0.90** | 0.86–0.94 |
-| 100 at a time | 709 | 619 | 0.90 | 27.2 | 16.2 | **0.53** | 0.51–0.60 |
-| 1 MiB of text in gzip | 565 | 316 | 0.57 | 3791.9 | 2540.4 | **0.66** | 0.63–0.69 |
-| 4 MiB streamed upload | 1435 | 1372 | 0.93 | 5981.2 | 4291.5 | **0.71** | 0.68–0.73 |
+| **HTTP/1.1** small GET | 227 | 172 | 0.72 | 41.9 | 20.2 | **0.44** | 0.42–0.48 |
+| 100 at a time | 556 | 451 | 0.79 | 40.5 | 16.1 | **0.43** | 0.42–0.44 |
+| 1 MiB of text in gzip | 452 | 280 | 0.62 | 2988.6 | 2014.9 | **0.69** | 0.67–0.70 |
+| 4 MiB streamed upload | 421 | 281 | 0.69 | 2004.2 | 1145.8 | **0.57** | 0.56–0.57 |
+| **HTTP/2** small GET | 594 | 501 | 0.83 | 92.6 | 82.1 | **0.90** | 0.87–0.92 |
+| 100 at a time | 671 | 555 | 0.82 | 30.5 | 15.1 | **0.50** | 0.48–0.50 |
+| 1 MiB of text in gzip | 492 | 305 | 0.63 | 3343.9 | 2446.1 | **0.73** | 0.73–0.74 |
+| 4 MiB streamed upload | 1314 | 1230 | 0.95 | 5465.5 | 3859.6 | **0.72** | 0.71–0.73 |
 
 Ours takes less CPU in every row. `reqwest` does more for its caller, which is part of
 the difference: it carries a URL, and layers for redirects and decompression, on every
@@ -72,27 +68,32 @@ the clear.
 
 | Workload | Requests/s: hyper | otf-http | Ratio | CPU µs/request: hyper | otf-http | Ratio | Middle half |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **HTTP/1.1** small GET, 1 connection | 19711 | 19052 | 0.95 | 21.9 | 24.4 | 1.11 | 1.07–1.18 |
-| 100 connections | 67637 | 73815 | 1.09 | 13.6 | 12.7 | **0.94** | 0.93–0.97 |
-| 1 MiB streamed download | 3552 | 2677 | 0.78 | 280.0 | 360.0 | 1.26 | 1.22–1.33 |
-| 1 MiB upload | 6952 | 4181 | 0.61 | 136.7 | 236.7 | 1.73 | 1.56–1.83 |
-| **HTTP/2** small GET, 1 connection | 13121 | 14778 | 1.08 | 32.5 | 28.8 | **0.89** | 0.86–0.95 |
-| 100 connections | 49274 | 57311 | 1.19 | 19.4 | 17.0 | **0.86** | 0.83–0.87 |
-| 1 connection, 50 streams | 74242 | 129361 | 1.82 | 5.8 | 5.5 | 0.96 | 0.91–1.00 |
-| 1 MiB streamed download | 1201 | 2313 | 1.88 | 810.0 | 423.3 | **0.52** | 0.51–0.53 |
-| 1 MiB upload | 2511 | 1954 | 0.78 | 376.7 | 496.7 | 1.31 | 1.25–1.37 |
+| **HTTP/1.1** small GET, 1 connection | 32857 | 31761 | 0.95 | 14.4 | 15.0 | 1.08 | 1.02–1.09 |
+| 100 connections | 92459 | 80272 | 0.92 | 10.7 | 11.8 | 1.15 | 1.00–1.26 |
+| 1 MiB streamed download | 4608 | 3834 | 0.83 | 216.7 | 260.0 | 1.18 | 1.15–1.26 |
+| 1 MiB upload | 7971 | 5513 | 0.69 | 126.7 | 183.3 | 1.49 | 1.43–1.52 |
+| **HTTP/2** small GET, 1 connection | 23247 | 25833 | 1.11 | 21.2 | 17.5 | **0.83** | 0.78–0.92 |
+| 100 connections | 55883 | 61929 | 1.10 | 17.7 | 16.1 | **0.92** | 0.90–0.93 |
+| 1 connection, 50 streams | 116432 | 217448 | 1.85 | 3.5 | 3.1 | **0.86** | 0.86–0.93 |
+| 1 MiB streamed download | 1874 | 3404 | 1.83 | 530.0 | 293.3 | **0.55** | 0.51–0.59 |
+| 1 MiB upload | 3229 | 2427 | 0.76 | 306.7 | 413.3 | 1.33 | 1.17–1.40 |
 
-- **Ahead:** many connections, and HTTP/2 except uploads.
-- **Behind:** uploads over both protocols, and large HTTP/1.1 downloads. `hyper` moves
-  bodies over HTTP/1.1 with less work than we do.
+- **Ahead:** HTTP/2, except uploads.
+- **Behind:** uploads over both protocols, and large HTTP/1.1 downloads: `hyper` moves
+  bodies with less work than we do there. Small HTTP/1.1 requests on one connection are
+  slightly behind.
+- **Unclear:** HTTP/1.1 with 100 connections. The range reaches 1.00, and rounds differed
+  widely.
 
 ## WebSocket broadcast
 
-One 16 KiB message to 1,000 connections, on one thread; medians of 7 runs. Measured at
-commit `30beddd`, on an idle machine (load 0.96).
+One 16 KiB message to 1,000 connections, on one thread; medians of 7 runs.
 
 | | Time | CPU | Peak memory over idle | Kept |
 | --- | --- | --- | --- | --- |
-| otf-http, shared | 12.99 ms | 12.37 ms | 17.36 MiB | 17.15 MiB |
-| otf-http, a copy for each | 15.33 ms | 16.48 ms | 33.07 MiB | 32.07 MiB |
-| `tokio-tungstenite` | not yet measured on an idle machine | | | |
+| otf-http, shared | 10.65 ms | 11.09 ms | 17.23 MiB | 17.14 MiB |
+| otf-http, a copy for each | 13.11 ms | 15.15 ms | 32.99 MiB | 32.05 MiB |
+| `tokio-tungstenite` | 9.03 ms | 9.55 ms | 17.43 MiB | 17.43 MiB |
+
+Sharing the message halves the memory. `tokio-tungstenite` shares it too: it holds as
+much memory as we do, and takes about 15% less time.
