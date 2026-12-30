@@ -51,10 +51,11 @@ All notable changes to this project are recorded here. The format follows
   and replaceable while it runs.
 - `tsr h2spec` and `tsr autobahn`, moved from ES-Runtime, run the HTTP/2 and
   WebSocket conformance suites, in CI too.
-- `tsr bench:server`, which compares the server with ES-Runtime's.
+- `tsr bench:client`, `tsr bench:server` and `tsr bench:ws-broadcast` compare with
+  `reqwest`, `hyper` and `tokio-tungstenite`, and need no other repository (D25).
+  The results are in `docs/BENCHMARKS.md`.
 - A fuzz target for whole server connections.
-- An example that fetches a page, and `tsr bench:client`, which compares the client
-  with ES-Runtime's.
+- An example that fetches a page.
 - A fuzz target for decoding response bodies.
 - A test that no crate builds a tokio runtime, reads the environment or opens a
   certificate store.
@@ -67,8 +68,6 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
-- `tsr bench:client`, `tsr bench:server` and `tsr bench:ws-broadcast` compare with
-  `reqwest`, `hyper` and `tokio-tungstenite`, and need no other repository (D25).
 - `otf-http-proto` is packaged without its test corpora.
 - The lock files cover every crate, at the versions tested for the first release.
 - `tsr deny` no longer lets the outside Brotli decoder ship: `otf-compress` 0.4 has its
@@ -77,4 +76,3 @@ All notable changes to this project are recorded here. The format follows
   refuse bytes after the end of a body.
 - `otf-http-client` decodes a body only as it is read, in all four codings. A few
   bytes of Brotli could expand to some tens of MiB at once.
-- `tsr bench:client` also fetches a compressed body.

@@ -66,6 +66,23 @@ A server is as short: see
 | DNS | A small stub resolver, or the system's | `hickory-resolver` | A full resolver, with a cache and DNSSEC |
 | TLS | `rustls` | `rustls`, `native-tls` | The same, or the system's library |
 
+### Speed today
+
+CPU time per request, ours ÷ theirs, so **under 1 is less than theirs**:
+
+| Workload | Client, against `reqwest` 0.13 | Server, against `hyper` 1.13 |
+| --- | --- | --- |
+| HTTP/1.1 small GET | 0.48 | 1.11 |
+| HTTP/1.1, 100 at a time | 0.49 | 0.94 |
+| HTTP/1.1 upload | 0.59 | 1.73 |
+| HTTP/2 small GET | 0.90 | 0.89 |
+| HTTP/2, 100 at a time | 0.53 | 0.86 |
+| HTTP/2 upload | 0.71 | 1.31 |
+
+Our server is still behind `hyper` on uploads, and on large HTTP/1.1 downloads. Every
+row, the method and the commands to repeat it are in
+[BENCHMARKS.md](docs/BENCHMARKS.md).
+
 HTTP is new, and the others have years of use behind them. What it adds is one set
 of crates where every decision that reaches outside the process is the caller's.
 
@@ -124,6 +141,7 @@ yours to build. Building `aws-lc-rs` needs a C compiler.
 | --- | --- |
 | [SPEC.md](docs/SPEC.md) | What it does: protocols, hooks, limits, errors |
 | [DECISIONS.md](docs/DECISIONS.md) | Why: each decision, and what was rejected |
+| [BENCHMARKS.md](docs/BENCHMARKS.md) | Speed against other crates, and how to repeat it |
 | [PLAN.md](docs/PLAN.md) | Milestones |
 | [CHANGELOG.md](CHANGELOG.md) | What changed, per release |
 
