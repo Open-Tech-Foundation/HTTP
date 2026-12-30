@@ -65,6 +65,9 @@ All notable changes to this project are recorded here. The format follows
   so a test-only crate cannot reach a published one.
 - A readme for each crate, and one for the project in the organisation's shape. Their
   examples are compiled as tests.
+- `release.toml` and the release workflow: a version made with `release version` is
+  published to crates.io, in dependency order, when its pull request is merged.
+- Each crate is packaged with its licence.
 
 ### Changed
 
