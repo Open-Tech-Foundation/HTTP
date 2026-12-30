@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Our server against ES-Runtime's, answering the same requests from the same load
-# generator, oha (cargo install oha), which is neither's. Linux only: a server's
-# CPU time comes from /proc. Needs ../ES-Runtime and python3; the first build takes
-# a few minutes and downloads V8.
+# Our server against hyper, answering the same requests from the same load generator,
+# oha (cargo install oha). oha is built on hyper too, but what it costs is not
+# counted. Linux only: a server's CPU time comes from /proc. Needs python3. The
+# versions are bench/Cargo.lock's.
 #
 #   get       small GETs on one connection, one after another
 #   100x      small GETs on 100 connections
@@ -10,14 +10,13 @@
 #   download  1 MiB answers in 64 streamed pieces, on 8 connections
 #   upload    1 MiB request bodies, read as they arrive, on 8 connections
 #
-# Each over HTTP/1.1 and HTTP/2, in the clear. Each server has one thread, as
-# ES-Runtime's has, on a core of its own; oha has the upper half of the cores. A
-# loop in Rust answers for both: what ES-Runtime's JavaScript would cost is not
-# here, but its connection counting and URL building are, which with ours are the
-# caller's. Every round runs both servers in a random order; the first round is
+# Each over HTTP/1.1 and HTTP/2, in the clear. Each server has one thread on a core of
+# its own; oha has the upper half of the cores. Both keep their own defaults. hyper
+# calls a function for a request, and ours hands it over on a channel, which is how
+# each is meant to be used. Every round runs both servers in a random order; the first round is
 # dropped. Reported for the requests per second, and for the server's CPU time (user
 # and system) per request, are each server's median round and the median over the
-# rounds of ours divided by ES-Runtime's: ours is better over 1 for the first and
+# rounds of ours divided by hyper's: ours is better over 1 for the first and
 # under 1 for the second. The last column is where the middle half of the CPU
 # ratios lie.
 #
@@ -25,13 +24,11 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../bench"
 rounds="${1:-8}"
-runtime=../../ES-Runtime
-[ -d "$runtime" ] || { echo "bench-server.sh needs ES-Runtime beside this repository" >&2; exit 1; }
 command -v oha >/dev/null || { echo "bench-server.sh needs oha: cargo install oha" >&2; exit 1; }
 
-# ES-Runtime's own versions of what it uses.
-[ -e Cargo.lock ] || cp "$runtime/Cargo.lock" Cargo.lock
-cargo build --release
+version() { awk -v name="$1" '$1 == "name" && $3 == "\"" name "\"" { getline; gsub(/"/, ""); print $3 }' Cargo.lock; }
+
+cargo build --release --locked
 
 work="$(mktemp -d)"
 servers=()
@@ -41,7 +38,7 @@ head -c 1048576 /dev/zero >"$work/upload"
 cpus="$(nproc)"
 half=$((cpus / 2))
 port="${PORT:-18970}"
-for name in es_runtime_server ours_server; do
+for name in server_hyper server_otf; do
     if (: >"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
         echo "bench-server.sh: port $port is already in use" >&2
         exit 1
@@ -55,21 +52,21 @@ for name in es_runtime_server ours_server; do
     port=$((port + 1))
 done
 
-echo "otf-http $(git describe --always --dirty), ES-Runtime $(git -C "$runtime" describe --always --dirty)"
-echo "$(rustc --version), $(oha --version), $cpus CPUs: one for the server, $((cpus - half)) for oha"
+echo "otf-http $(git describe --always --dirty), hyper $(version hyper), hyper-util $(version hyper-util)"
+echo "$(rustc --version), load $(cut -d' ' -f1 /proc/loadavg), $(oha --version), $cpus CPUs: one for the server, $((cpus - half)) for oha"
 taskset -c "$half-$((cpus - 1))" python3 -I - "$rounds" "$work/upload" "$((port - 2))" "${servers[@]}" <<'PY'
 import json, os, random, statistics, subprocess, sys
 
 rounds, upload, port = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
-SERVERS = {"ES-Runtime": (port, sys.argv[4]), "otf-http": (port + 1, sys.argv[5])}
+SERVERS = {"hyper": (port, sys.argv[4]), "otf-http": (port + 1, sys.argv[5])}
 TICK = os.sysconf("SC_CLK_TCK")
 # name: (path, requests, oha's options); HTTP/1.1 has no streams.
 WORK = {
     "get": ("/", 8000, ["-c", "1"]),
     "100x": ("/", 40000, ["-c", "100"]),
     "streams": ("/", 40000, ["-c", "1", "-p", "50"]),
-    "download": ("/stream", 600, ["-c", "8"]),
-    "upload": ("/", 600, ["-c", "8", "-m", "POST", "-D", upload]),
+    "download": ("/stream", 1500, ["-c", "8"]),
+    "upload": ("/", 1500, ["-c", "8", "-m", "POST", "-D", upload]),
 }
 
 
@@ -106,7 +103,7 @@ for turn in range(rounds + 1):
                 taken.setdefault((protocol, name, server), []).append(result)
 
 print(f"{'':12}{'requests/s':>22}{'ratio':>8}{'CPU us/request':>24}{'ratio':>8}{'middle half':>16}")
-print(f"{'':12}{'ES-Runtime':>12}{'otf-http':>10}{'':8}{'ES-Runtime':>14}{'otf-http':>10}")
+print(f"{'':12}{'hyper':>12}{'otf-http':>10}{'':8}{'hyper':>14}{'otf-http':>10}")
 for protocol, name in CASES:
     theirs, ours = (list(zip(*taken[protocol, name, server])) for server in SERVERS)
     row = f"{protocol + ' ' + name:12}"

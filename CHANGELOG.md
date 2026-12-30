@@ -67,6 +67,8 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- `tsr bench:client`, `tsr bench:server` and `tsr bench:ws-broadcast` compare with
+  `reqwest`, `hyper` and `tokio-tungstenite`, and need no other repository (D25).
 - `otf-http-proto` is packaged without its test corpora.
 - The lock files cover every crate, at the versions tested for the first release.
 - `tsr deny` no longer lets the outside Brotli decoder ship: `otf-compress` 0.4 has its

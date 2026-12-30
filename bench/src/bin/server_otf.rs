@@ -3,7 +3,7 @@ use bytes::Bytes;
 use otf_http_bench::{DOWNLOAD_PIECE, DOWNLOAD_PIECES, HELLO, TEXT, port};
 use otf_http_server::{Body, Config, Connection, Exchange, Response, Server};
 
-/// One thread, as ES-Runtime's own server has.
+/// One thread, as hyper's has.
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let (requests, mut incoming) = tokio::sync::mpsc::channel::<Exchange>(1024);

@@ -71,14 +71,14 @@ impl Plan {
 
     /// Runs `request` `count` times, `width` at a time, after one to connect,
     /// and prints the milliseconds it took.
-    pub async fn run<F: Future<Output = Vec<u8>>>(&self, request: impl Fn() -> F) {
+    pub async fn run<F: Future<Output: AsRef<[u8]>>>(&self, request: impl Fn() -> F) {
         let expected = self.expected();
-        assert_eq!(request().await, expected);
+        assert_eq!(request().await.as_ref(), expected);
         let started = Instant::now();
         for _ in 0..self.count / self.width {
             let batch = (0..self.width).map(|_| request());
             for body in futures_util::future::join_all(batch).await {
-                assert_eq!(body, expected);
+                assert_eq!(body.as_ref(), expected);
             }
         }
         println!("MS={:.1}", started.elapsed().as_secs_f64() * 1e3);

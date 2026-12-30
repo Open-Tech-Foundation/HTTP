@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Our client against ES-Runtime's, with the same requests to the same server,
-# which is Node's own. Needs ../ES-Runtime, node, openssl and python3; the first
-# build takes a few minutes and downloads V8, which ES-Runtime's client crate
-# brings with it.
+# Our client against reqwest, with the same requests to the same server, which is
+# Node's own. Needs node, openssl and python3. The versions are bench/Cargo.lock's.
 #
 #   get     small GETs, one after another     the cost of one exchange
 #   100x    small GETs, 100 at a time         parallel connections, or streams
@@ -13,7 +11,7 @@
 # separate halves of the cores. Every round runs both clients in a random order;
 # the first round is dropped. Reported for the wall time, and for the client's CPU
 # time (user and system) per request, are each client's best round and the median
-# over the rounds of ours divided by ES-Runtime's: under 1, ours took less. Runs
+# over the rounds of ours divided by reqwest's: under 1, ours took less. Runs
 # of one round are seconds apart, so what else the machine does cancels out of
 # that ratio. The server is slower than either client, so the CPU time says more
 # about them than the wall time; its last column is where the middle half of the
@@ -23,12 +21,9 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../bench"
 rounds="${1:-15}"
-runtime=../../ES-Runtime
-[ -d "$runtime" ] || { echo "bench-client.sh needs ES-Runtime beside this repository" >&2; exit 1; }
+version() { awk -v name="$1" '$1 == "name" && $3 == "\"" name "\"" { getline; gsub(/"/, ""); print $3 }' Cargo.lock; }
 
-# ES-Runtime's own versions of what it uses.
-[ -e Cargo.lock ] || cp "$runtime/Cargo.lock" Cargo.lock
-cargo build --release
+cargo build --release --locked
 
 work="$(mktemp -d)"
 server=""
@@ -56,14 +51,14 @@ for port in "$h1" "$h2"; do
 done
 kill -0 "$server"
 
-echo "otf-http $(git describe --always --dirty), ES-Runtime $(git -C "$runtime" describe --always --dirty)"
-echo "$(rustc --version), node $(node --version), $cpus CPUs: $half for each side"
+echo "otf-http $(git describe --always --dirty), reqwest $(version reqwest) on hyper $(version hyper)"
+echo "$(rustc --version), load $(cut -d' ' -f1 /proc/loadavg), node $(node --version), $cpus CPUs: $half for each side"
 taskset -c "$half-$((cpus - 1))" python3 -I - "$rounds" "$work/ca.pem" "$h1" "$h2" <<'PY'
 import random, statistics, subprocess, sys
 from resource import RUSAGE_CHILDREN, getrusage
 
 rounds, ca, h1, h2 = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-CLIENTS = {"ES-Runtime": "es_runtime", "otf-http": "ours"}
+CLIENTS = {"reqwest": "client_reqwest", "otf-http": "client_otf"}
 # name: (workload, at a time, requests)
 WORK = {"get": ("get", 1, 4000), "100x": ("get", 100, 20000), "gzip": ("gzip", 1, 150), "upload": ("upload", 1, 200)}
 
@@ -89,7 +84,7 @@ for turn in range(rounds + 1):
                     taken.setdefault((protocol, name, client), []).append(result)
 
 print(f"{'':12}{'wall ms':>22}{'ratio':>8}{'CPU us/request':>24}{'ratio':>8}{'middle half':>16}")
-print(f"{'':12}{'ES-Runtime':>12}{'otf-http':>10}{'':8}{'ES-Runtime':>14}{'otf-http':>10}")
+print(f"{'':12}{'reqwest':>12}{'otf-http':>10}{'':8}{'reqwest':>14}{'otf-http':>10}")
 for protocol in ("h1", "h2"):
     for name in WORK:
         theirs, ours = (list(zip(*taken[protocol, name, client])) for client in CLIENTS)

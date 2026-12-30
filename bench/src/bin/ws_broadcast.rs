@@ -1,21 +1,27 @@
 //! One message to many WebSockets, and what that takes: `scripts/bench-ws-broadcast.sh`
 //! runs it and says what the columns are.
 //!
-//!   ws_broadcast <shared|copied> <connections> <broadcasts> <cpus for the peers>
+//!   ws_broadcast <shared|copied|tungstenite> <connections> <broadcasts> <cpus for the peers>
 //!   ws_broadcast peers <port> <connections>      (started by the first)
 //!
 //! `copied` is otf-http-ws with a copy of the message for each connection, which is
-//! what its messages cost before they shared their payload.
+//! what its messages cost before they shared their payload. `tungstenite` is
+//! tokio-tungstenite, whose messages share theirs too, with a queue and a task for
+//! each connection, which otf-http-ws has of its own.
 use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
+use futures_util::stream::SplitStream;
+use futures_util::{SinkExt, StreamExt};
 use otf_http_server::accept_websocket;
 use otf_http_server::ws::{Limits, MAX_BUFFERED, Message, WebSocketReceiver, WebSocketSender};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_tungstenite::{WebSocketStream, tungstenite};
 
 const MESSAGE: usize = 16 * 1024;
 /// The message as a server sends it: 4 bytes of header.
@@ -37,7 +43,7 @@ fn main() {
             .unwrap();
         runtime.block_on(peers(number(1), number(2)));
     } else {
-        // One thread, as ES-Runtime's own server has.
+        // One thread: a connection's cost is easier to see on one.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -91,24 +97,66 @@ fn say_done() {
 }
 
 /// The server's side of every connection.
-struct Server {
-    senders: Vec<WebSocketSender>,
-    /// Kept, since a connection ends without its receiver.
-    _receivers: Vec<WebSocketReceiver>,
-    copy: bool,
+enum Server {
+    Otf {
+        senders: Vec<WebSocketSender>,
+        /// Kept, since a connection ends without its receiver.
+        receivers: Vec<WebSocketReceiver>,
+        copy: bool,
+    },
+    Tungstenite {
+        queues: Vec<mpsc::UnboundedSender<tungstenite::Message>>,
+        /// Kept: half of the connection.
+        receivers: Vec<SplitStream<WebSocketStream<TcpStream>>>,
+    },
 }
 
 impl Server {
     async fn broadcast(&self, payload: Vec<u8>) {
-        let message = Message::Binary(payload.into());
-        let sends = self.senders.iter().map(|sender| {
-            sender.send(match &message {
-                Message::Binary(bytes) if self.copy => Message::Binary(bytes.to_vec().into()),
-                message => message.clone(),
-            })
-        });
-        for sent in join_all(sends).await {
-            sent.unwrap();
+        match self {
+            Server::Otf { senders, copy, .. } => {
+                let message = Message::Binary(payload.into());
+                let sends = senders.iter().map(|sender| {
+                    sender.send(match &message {
+                        Message::Binary(bytes) if *copy => Message::Binary(bytes.to_vec().into()),
+                        message => message.clone(),
+                    })
+                });
+                for sent in join_all(sends).await {
+                    sent.unwrap();
+                }
+            }
+            Server::Tungstenite { queues, .. } => {
+                let message = tungstenite::Message::Binary(payload.into());
+                for queue in queues {
+                    queue.send(message.clone()).unwrap();
+                }
+            }
+        }
+    }
+
+    async fn accept(&mut self, stream: TcpStream) {
+        match self {
+            Server::Otf {
+                senders, receivers, ..
+            } => {
+                let socket = accept_websocket(stream, Limits::default()).await.unwrap();
+                let (sender, receiver) = socket.split(MAX_BUFFERED);
+                senders.push(sender);
+                receivers.push(receiver);
+            }
+            Server::Tungstenite { queues, receivers } => {
+                let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let (mut sink, receiver) = socket.split();
+                let (queue, mut queued) = mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    while let Some(message) = queued.recv().await {
+                        sink.send(message).await.unwrap();
+                    }
+                });
+                queues.push(queue);
+                receivers.push(receiver);
+            }
         }
     }
 }
@@ -124,27 +172,26 @@ async fn serve(which: &str, connections: usize, broadcasts: usize, cpus: &str) {
         .spawn()
         .unwrap();
     let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    let (tell, mut done) = tokio::sync::mpsc::unbounded_channel();
+    let (tell, mut done) = mpsc::unbounded_channel();
     std::thread::spawn(move || lines.map_while(Result::ok).all(|_| tell.send(()).is_ok()));
 
-    let (mut senders, mut receivers) = (Vec::new(), Vec::new());
-    while senders.len() < connections {
+    let mut server = match which {
+        "shared" | "copied" => Server::Otf {
+            senders: Vec::new(),
+            receivers: Vec::new(),
+            copy: which == "copied",
+        },
+        "tungstenite" => Server::Tungstenite {
+            queues: Vec::new(),
+            receivers: Vec::new(),
+        },
+        _ => panic!("shared, copied or tungstenite, not {which}"),
+    };
+    for _ in 0..connections {
         let (stream, _) = listener.accept().await.unwrap();
         stream.set_nodelay(true).unwrap();
-        let socket = accept_websocket(stream, Limits::default()).await.unwrap();
-        let (sender, receiver) = socket.split(MAX_BUFFERED);
-        senders.push(sender);
-        receivers.push(receiver);
+        server.accept(stream).await;
     }
-    let server = Server {
-        senders,
-        _receivers: receivers,
-        copy: match which {
-            "shared" => false,
-            "copied" => true,
-            _ => panic!("shared or copied, not {which}"),
-        },
-    };
     done.recv().await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
 

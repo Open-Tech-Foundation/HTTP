@@ -387,15 +387,29 @@ HTTP, which has all three.
 2026-12-30. `tsr bench:ws-broadcast` sends one 16 KiB message to 1,000 connections and
 reports the time, the server's CPU time and its memory per broadcast.
 - **Shared against copied:** a clone of one message per connection, and a copy of it per
-  connection, which is what D21 saves. ES-Runtime's own broadcast was a third until it
-  switched to this crate (its `0193144e`). Its old code could still be compared at
-  `cc2d4b2a`, but that needs a second checkout of it to build, and decides nothing now.
+  connection, which is what D21 saves. Beside them, tokio-tungstenite (D25).
 - **A broadcast ends** when every peer has the whole message, not when the sends
   return, which would leave out the writing.
 - **Only on an idle machine:** it fails when the load is 1 or more, rather than report
   numbers that mean nothing.
 - **What it cannot show:** sharing saves the copies that wait in queues. Each connection
   still frames the message into a buffer of its own (D21), and keeps the buffer.
+
+## D25: Benchmarks compare with the crates people would otherwise use
+2026-12-30. The client is measured against `reqwest`, the server against `hyper`, and the
+WebSocket broadcast against `tokio-tungstenite`. ES-Runtime's code was the measure while
+it was being replaced; now it runs on these crates.
+- **Only this repository is needed**, so that anyone can repeat the numbers.
+- **None of it ships.** `bench/` is a package outside the workspace that is never
+  published, so the compared crates are in no graph `tsr deny` lets ship.
+- **`bench/Cargo.lock` is committed:** it says which versions were measured.
+- **Everyone's defaults**, but for what would make the work differ: the same request
+  fields and trust, no proxy from the environment, and the same number of threads.
+- **The results are in one place,** [BENCHMARKS.md](BENCHMARKS.md), with the commit, the
+  machine and the command.
+
+*Rejected:* other crates' published numbers, which come from other machines and other
+work.
 
 ---
 

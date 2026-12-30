@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # One 16 KiB WebSocket message sent to 1,000 connections by otf-http-ws, shared and
-# copied. Linux only: memory and CPU time come from /proc. Needs python3, and
-# ../ES-Runtime, which bench/ depends on for the other benchmarks; the first build takes
-# a few minutes and downloads V8.
+# copied, and by tokio-tungstenite. Linux only: memory and CPU time come from /proc.
+# Needs python3. The versions are bench/Cargo.lock's.
 #
 #   shared      a clone of one message for each connection
 #   copied      the same with a copy for each, as before messages shared their payload
+#   tungstenite a clone for each, as shared, through a queue and a task for each connection
 #
 # The server has one thread on a core of its own, and the peers, in a process of
 # their own, the upper half of the cores. A broadcast is over when every peer has the
@@ -27,12 +27,9 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../bench"
 runs="${1:-7}"
-runtime=../../ES-Runtime
-[ -d "$runtime" ] || { echo "bench-ws-broadcast.sh needs ES-Runtime beside this repository" >&2; exit 1; }
+version() { awk -v name="$1" '$1 == "name" && $3 == "\"" name "\"" { getline; gsub(/"/, ""); print $3 }' Cargo.lock; }
 
-# ES-Runtime's own versions of what it uses.
-[ -e Cargo.lock ] || cp "$runtime/Cargo.lock" Cargo.lock
-cargo build --release --bin ws_broadcast
+cargo build --release --locked --bin ws_broadcast
 
 load() { cut -d' ' -f1 /proc/loadavg; }
 idle() { awk -v now="$(load)" 'BEGIN { exit !(now < 1) }'; }
@@ -46,13 +43,13 @@ idle || { echo "bench-ws-broadcast.sh: the machine is busy: load $(load), needs 
 ulimit -n 4096
 cpus="$(nproc)"
 half=$((cpus / 2))
-echo "otf-http $(git describe --always --dirty)"
+echo "otf-http $(git describe --always --dirty), tokio-tungstenite $(version tokio-tungstenite)"
 echo "$(rustc --version), load $(load), $cpus CPUs: one for the server, $((cpus - half)) for the peers"
 python3 -I - "$runs" "$half-$((cpus - 1))" <<'PY'
 import random, statistics, subprocess, sys
 
 runs, peers = int(sys.argv[1]), sys.argv[2]
-SERVERS = ["shared", "copied"]
+SERVERS = ["shared", "copied", "tungstenite"]
 CONNECTIONS, BROADCASTS = 1000, 100
 taken = {name: [] for name in SERVERS}
 for _ in range(runs):

@@ -60,16 +60,17 @@ run = "./scripts/check-hpack-tables.sh"
 [tasks.fuzz]
 run = "./scripts/fuzz.sh"
 
-# Our client against ES-Runtime's, which must be beside this repository.
+# Our client against reqwest; needs node and openssl. What the benchmarks measured is
+# in docs/BENCHMARKS.md.
 [tasks."bench:client"]
 run = "./scripts/bench-client.sh"
 
-# Our server against ES-Runtime's; also needs oha (cargo install oha).
+# Our server against hyper; needs oha (cargo install oha).
 [tasks."bench:server"]
 run = "./scripts/bench-server.sh"
 
-# One WebSocket message to 1,000 connections, shared and copied. Waits for an idle
-# machine, and fails without one.
+# One WebSocket message to 1,000 connections, shared and copied, and
+# tokio-tungstenite's. Waits for an idle machine, and fails without one.
 [tasks."bench:ws-broadcast"]
 run = "./scripts/bench-ws-broadcast.sh"
 

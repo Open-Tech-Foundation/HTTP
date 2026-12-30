@@ -32,6 +32,5 @@ rustc-ice-*.txt
 # The whole hpack-test-case corpus, fetched by scripts/fetch-hpack-test-case.sh.
 /crates/otf-http-proto/tests/corpus/hpack-test-case-full/
 
-# The benchmark: its build, and a lock file that starts as ES-Runtime's.
+# The benchmark's build.
 /bench/target/
-/bench/Cargo.lock
